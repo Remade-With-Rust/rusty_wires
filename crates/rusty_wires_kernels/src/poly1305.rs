@@ -23,6 +23,34 @@ pub(crate) struct Poly1305 {
     s: [u64; 2],
 }
 
+/// See [`Poly1305::running`].
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub(crate) struct Running {
+    h: [u64; 3],
+    r0: u64,
+    r1: u64,
+    s1: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Running {
+    /// One whole block, as [`Poly1305::padded`] takes each.
+    #[inline(always)]
+    pub fn block(&mut self, b: &[u8; 16]) {
+        let [h0, h1, h2] = self.h;
+        let (sum, carry) = (u128::from(h0) | u128::from(h1) << 64).overflowing_add(u128::from_le_bytes(*b));
+        let (h0, h1) = (sum as u64, (sum >> 64) as u64);
+        let h2 = h2 + 1 + u64::from(carry);
+        let d0 = wide(h0, self.r0) + wide(h1, self.s1);
+        let d1 = wide(h0, self.r1) + wide(h1, self.r0) + u128::from(h2 * self.s1) + (d0 >> 64);
+        let d2 = h2 * self.r0 + (d1 >> 64) as u64;
+        let over = (d2 & !3) + (d2 >> 2);
+        let (low, carry) = (u128::from(d0 as u64) | u128::from(d1 as u64) << 64).overflowing_add(u128::from(over));
+        self.h = [low as u64, (low >> 64) as u64, (d2 & 3) + u64::from(carry)];
+    }
+}
+
 fn word(b: &[u8]) -> u64 {
     let mut w = [0; 8];
     w.copy_from_slice(&b[..8]);
@@ -85,6 +113,19 @@ impl Poly1305 {
             h2 = (d2 & 3) + u64::from(carry);
         }
         self.h = [h0, h1, h2];
+    }
+
+    /// The sum by itself, for a caller that takes blocks one at a time among other work.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn running(&self) -> Running {
+        Running { h: self.h, r0: self.r[0], r1: self.r[1], s1: self.r[1] + (self.r[1] >> 2) }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn resume(&mut self, r: &Running) {
+        self.h = r.h;
     }
 
     /// `a * r`, reduced as far as between blocks.

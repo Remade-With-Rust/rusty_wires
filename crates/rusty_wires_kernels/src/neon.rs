@@ -15,6 +15,8 @@ use crate::poly1305::Poly1305;
 const BLOCK: usize = 64;
 const BLOCKS: usize = 4;
 const BATCH: usize = BLOCKS * BLOCK;
+/// Double rounds.
+const ROUNDS: usize = 10;
 
 #[target_feature(enable = "neon")]
 fn load(b: &[u8; 16]) -> uint8x16_t {
@@ -38,6 +40,17 @@ fn words(w: &[u32; 4]) -> uint32x4_t {
 #[inline]
 #[target_feature(enable = "neon")]
 fn batch(state: &[u32; 16], counter: u32) -> [uint8x16_t; BATCH / 16] {
+    batch_beside::<0>(state, counter, &mut Poly1305::new(&[0; 32]), &[])
+}
+
+/// [`batch`], and beside it the MAC of `groups`, at most [`ROUNDS`] of them: one with each double round.
+///
+/// A small Arm core takes one vector instruction a cycle and can take an integer one with it. The cipher is
+/// all vector and the MAC all integer, so in one loop body they cost little more than the cipher alone.
+/// One after the other, the MAC was a third of a full packet's time on a Cortex-A53.
+#[inline]
+#[target_feature(enable = "neon")]
+fn batch_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly1305, groups: &[[[u8; 16]; N]]) -> [uint8x16_t; BATCH / 16] {
     let rotate8 = load(&[3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14]);
     let first = |i: usize| if i == 12 { vaddq_u32(vdupq_n_u32(counter), words(&[0, 1, 2, 3])) } else { vdupq_n_u32(state[i]) };
     let [mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3, mut c0, mut c1, mut c2, mut c3, mut d0, mut d1, mut d2, mut d3]: [uint32x4_t; 16] = core::array::from_fn(first);
@@ -55,7 +68,17 @@ fn batch(state: &[u32; 16], counter: u32) -> [uint8x16_t; BATCH / 16] {
             $($b = { let t = veorq_u32($b, $c); vsriq_n_u32::<25>(vshlq_n_u32::<7>(t), t) };)*
         };
     }
-    for _ in 0..10 {
+    debug_assert!(groups.len() <= ROUNDS);
+    let mut sum = mac.running();
+    for group in groups {
+        quarters!((a0, b0, c0, d0), (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3));
+        for b in group {
+            sum.block(b);
+        }
+        quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
+    }
+    mac.resume(&sum);
+    for _ in groups.len()..ROUNDS {
         quarters!((a0, b0, c0, d0), (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3));
         quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
     }
@@ -262,20 +285,84 @@ impl<'a> Stream<'a> {
     }
 }
 
+/// From this length on the two are done beside each other. Below it there is no batch to do it beside.
+const LONG: usize = BATCH - BLOCK + 1;
+
 /// [`crate::Key::seal`], from its state.
 #[target_feature(enable = "neon")]
 pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
     let (stream, mac_key) = Stream::new(state);
-    stream.apply(data);
-    tag(&mac_key, aad, data)
+    if data.len() < LONG {
+        stream.apply(data);
+        return tag(&mac_key, aad, data);
+    }
+    let mut mac = Poly1305::new(&mac_key);
+    mac.padded(aad);
+    // what is encrypted is authenticated beside the next batch: the MAC is always one behind
+    let mut sealed = BATCH - BLOCK;
+    let mut done = 0;
+    xor(&mut data[..sealed], &stream.first[BLOCK / 16..]);
+    let mut counter = BLOCKS as u32;
+    while sealed < data.len() {
+        let (pairs, _) = data[done..sealed].as_chunks::<16>().0.as_chunks::<2>();
+        let next = batch_beside(state, counter, &mut mac, pairs);
+        done += 32 * pairs.len();
+        let end = data.len().min(sealed + BATCH);
+        xor(&mut data[sealed..end], &next);
+        sealed = end;
+        counter += BLOCKS as u32;
+    }
+    mac.padded(&data[done..]);
+    mac.lengths(aad.len(), data.len());
+    mac.finish()
 }
 
 /// [`crate::Key::open`], from its state.
 #[target_feature(enable = "neon")]
 pub(crate) fn open(state: &[u32; 16], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
     let (stream, mac_key) = Stream::new(state);
-    let right = crate::same(&self::tag(&mac_key, aad, data), tag);
-    if right {
+    if data.len() < LONG {
+        let right = crate::same(&self::tag(&mac_key, aad, data), tag);
+        if right {
+            stream.apply(data);
+        }
+        return right;
+    }
+    let mut mac = Poly1305::new(&mac_key);
+    mac.padded(aad);
+    // here the MAC goes first, three blocks a double round, so that it stays ahead of the decryption
+    let (mut opened, mut done) = (0, 0);
+    let mut ready = stream.first;
+    let mut skip = BLOCK / 16;
+    let mut counter = BLOCKS as u32;
+    while opened < data.len() {
+        let end = data.len().min(opened + BATCH - 16 * skip);
+        let more = end < data.len();
+        let threes = data[done..].as_chunks::<16>().0.as_chunks::<3>().0;
+        let threes = &threes[..threes.len().min(ROUNDS)];
+        let next = if more { Some(batch_beside(state, counter, &mut mac, threes)) } else { None };
+        if more {
+            done += 48 * threes.len();
+        }
+        if done < end {
+            // the last of it, or a message too short to get ahead in
+            let whole = if more { (end - done).next_multiple_of(16) } else { data.len() - done };
+            mac.padded(&data[done..done + whole]);
+            done += whole;
+        }
+        xor(&mut data[opened..end], &ready[skip..]);
+        (opened, skip) = (end, 0);
+        if let Some(n) = next {
+            ready = n;
+            counter += BLOCKS as u32;
+        }
+    }
+    mac.padded(&data[done..]);
+    mac.lengths(aad.len(), data.len());
+    let right = crate::same(&mac.finish(), tag);
+    if !right {
+        // nobody is to see what a forger had decrypted: the same again puts back what came
+        let (stream, _) = Stream::new(state);
         stream.apply(data);
     }
     right
