@@ -3,7 +3,7 @@
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -14,14 +14,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
 use rusty_wires_engine::{Device, HEADROOM, MAX_PACKET, Now, Random, Sink, TAILROOM};
-use rusty_wires_tun::{Sockets, Tun, interface_exists, wait};
+use rusty_wires_tun::offload::{Joiner, NOTE, split};
+use rusty_wires_tun::{Batch, Sockets, Tun, interface_exists, wait};
 
 use crate::tool::CONTROL_DIR;
 
 /// What fits in an Ethernet frame once this protocol, UDP and IPv6 have had theirs.
 const DEFAULT_MTU: u32 = 1_420;
-/// Packets taken from one side before the other gets a turn.
-const TURN: usize = 64;
+/// Reads from one side, of up to 64 packets each, before the other gets a turn.
+const TURN: usize = 16;
 /// A control request longer than this is not one. A thousand peers fit many times over.
 const MAX_REQUEST: u64 = 16 << 20;
 /// How long one control client may keep the tunnel waiting.
@@ -104,18 +105,34 @@ impl Drop for Control {
     }
 }
 
-/// Where the engine's output goes. A datagram the network refuses is lost, as one on the way is.
+/// Where the engine's output goes: gathered, so that one system call takes many. What the network
+/// refuses is lost, as a datagram on the way is.
 struct Wires<'a> {
     tun: &'a Tun,
     sockets: &'a Sockets,
+    out: &'a mut Output,
+}
+
+/// What is gathered and not yet given to the kernel. Nothing stays here while the tunnel waits.
+#[derive(Default)]
+struct Output {
+    datagrams: Batch,
+    packets: Joiner,
+}
+
+impl Wires<'_> {
+    fn flush(&mut self) {
+        self.out.datagrams.send(self.sockets);
+        self.out.packets.flush(&mut |f| drop(self.tun.write(f)));
+    }
 }
 
 impl Sink for Wires<'_> {
     fn network(&mut self, to: SocketAddr, datagram: &[u8]) {
-        let _ = self.sockets.send(to, datagram);
+        self.out.datagrams.push(self.sockets, to, datagram);
     }
     fn tunnel(&mut self, packet: &[u8]) {
-        let _ = self.tun.write(packet);
+        self.out.packets.push(packet, &mut |f| drop(self.tun.write(f)));
     }
 }
 
@@ -125,6 +142,7 @@ struct Tunnel {
     mark: u32,
     device: Device<System>,
     started: Instant,
+    output: Output,
 }
 
 /// Run `name` until its interface is deleted.
@@ -136,7 +154,7 @@ pub fn run(name: &str) -> Result<(), String> {
     let name = tun.name().to_owned();
     let sockets = Sockets::bind(0, 0).map_err(|e| format!("cannot open a UDP socket: {e}"))?;
     let control = Control::listen(&name).map_err(|e| format!("cannot listen in {CONTROL_DIR}: {e}"))?;
-    let mut t = Tunnel { tun, sockets, mark: 0, device: Device::new(System, DEFAULT_MTU as usize), started: Instant::now() };
+    let mut t = Tunnel { tun, sockets, mark: 0, device: Device::new(System, DEFAULT_MTU as usize), started: Instant::now(), output: Output::default() };
     t.serve(&control).map_err(|e| format!("{name}: {e}"))
 }
 
@@ -146,16 +164,15 @@ impl Tunnel {
     }
 
     fn serve(&mut self, control: &Control) -> io::Result<()> {
-        let mut buffer = vec![0u8; HEADROOM + MAX_PACKET + TAILROOM];
+        // a frame of any size, and another for the packets it is cut into
+        let mut buffer = vec![0u8; HEADROOM + 65_536 + TAILROOM];
+        let mut spare = buffer.clone();
         let mut mtu_checked = Duration::ZERO;
         loop {
             let now = self.now();
             let due = self.device.next_tick().map(|at| at.saturating_sub(now.steady));
-            let ready = {
-                let mut fds: Vec<BorrowedFd<'_>> = vec![self.tun.as_fd(), control.listener.as_fd()];
-                fds.extend(self.sockets.as_fds());
-                wait(&fds, due)?
-            };
+            let [v4, v6] = self.sockets.as_fds();
+            let ready = wait([Some(self.tun.as_fd()), Some(control.listener.as_fd()), v4, v6], due)?;
             let now = self.now();
             if now.steady >= mtu_checked + Duration::from_secs(1) {
                 mtu_checked = now.steady;
@@ -166,12 +183,15 @@ impl Tunnel {
                     Err(_) => {}
                 }
             }
-            let mut wires = Wires { tun: &self.tun, sockets: &self.sockets };
+            let mut wires = Wires { tun: &self.tun, sockets: &self.sockets, out: &mut self.output };
             if ready[0] {
                 for _ in 0..TURN {
-                    match self.tun.read(&mut buffer[HEADROOM..HEADROOM + MAX_PACKET]) {
+                    match self.tun.read(&mut buffer[HEADROOM - NOTE..HEADROOM + MAX_PACKET]) {
                         Ok(0) => break,
-                        Ok(n) => self.device.from_tunnel_in_place(&mut buffer, n, now, &mut wires),
+                        Ok(n) => {
+                            // a frame the kernel got wrong is not one to send
+                            let _ = split(&mut buffer, n, HEADROOM, TAILROOM, &mut spare, |room, len| self.device.from_tunnel_in_place(room, len, now, &mut wires));
+                        }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         // the interface was deleted: that is how a tunnel is told to end
                         Err(_) if !interface_exists(self.tun.name()) => return Ok(()),
@@ -180,15 +200,24 @@ impl Tunnel {
                     }
                 }
             }
-            if ready[2..].contains(&true) {
+            for which in 0..2 {
                 for _ in 0..TURN {
-                    match self.sockets.receive(&mut buffer) {
-                        Ok((n, from)) => self.device.from_network(&mut buffer[..n], from, now, &mut wires),
+                    if !ready[2 + which] {
+                        break;
+                    }
+                    match self.sockets.receive(which, &mut buffer) {
+                        Ok(got) => {
+                            for datagram in buffer[..got.len].chunks_mut(got.each) {
+                                self.device.from_network(datagram, got.from, now, &mut wires);
+                            }
+                        }
+                        // an earlier send that bounced is told here too: it is not this socket's end
                         Err(_) => break,
                     }
                 }
             }
             self.device.tick(now, &mut wires);
+            wires.flush();
             if ready[1]
                 && let Ok((client, _)) = control.listener.accept()
             {
@@ -234,7 +263,9 @@ impl Tunnel {
         }
         self.mark = mark;
         let now = self.now();
-        self.device.apply(u, now, &mut Wires { tun: &self.tun, sockets: &self.sockets });
+        let mut wires = Wires { tun: &self.tun, sockets: &self.sockets, out: &mut self.output };
+        self.device.apply(u, now, &mut wires);
+        wires.flush();
         Ok(())
     }
 }

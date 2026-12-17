@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io;
 use std::mem;
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
@@ -25,13 +25,27 @@ fn request(name: &str) -> io::Result<libc::ifreq> {
     Ok(r)
 }
 
-/// Make `file`, an open `/dev/net/tun`, the other end of interface `name`: IP packets, no header.
+// What a tunnel can take (linux/if_tun.h): packets whose checksum is still to do, and TCP and UDP
+// not yet cut, with or without congestion marks.
+const CHECKSUM: libc::c_ulong = 0x01;
+const TCP: libc::c_ulong = 0x02 | 0x04 | 0x08;
+const UDP: libc::c_ulong = 0x20 | 0x40;
+
+/// Make `file`, an open `/dev/net/tun`, the other end of interface `name`: IP packets, each after the
+/// note of [`crate::offload`].
 pub(crate) fn attach_tun(file: &File, name: &str) -> io::Result<String> {
     let mut r = request(name)?;
-    r.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
+    r.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
     // SAFETY: the descriptor is open for as long as `file` is borrowed, and TUNSETIFF reads and
     // writes one ifreq, which `r` is.
     check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &mut r) })?;
+    // the most first; a kernel that takes none of them gives whole packets, with an empty note
+    for offer in [CHECKSUM | TCP | UDP, CHECKSUM | TCP] {
+        // SAFETY: the descriptor is open, and TUNSETOFFLOAD takes its argument as a number.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETOFFLOAD as _, offer) } == 0 {
+            break;
+        }
+    }
     let len = r.ifr_name.iter().position(|c| *c == 0).unwrap_or(libc::IFNAMSIZ);
     Ok(r.ifr_name[..len].iter().map(|c| *c as u8 as char).collect())
 }
@@ -94,14 +108,128 @@ pub(crate) fn enlarge_buffers(s: &UdpSocket, bytes: i32) {
     }
 }
 
-pub(crate) fn poll(fds: &[BorrowedFd<'_>], at_most: Option<Duration>) -> io::Result<Vec<bool>> {
-    let mut all: Vec<libc::pollfd> = fds.iter().map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+/// Ask for datagrams of one sender that came together to be given together. Best effort.
+pub(crate) fn join_received(s: &UdpSocket) {
+    let _ = set_option(s, libc::SOL_UDP, libc::UDP_GRO, 1);
+}
+
+/// Space for one control message of up to eight bytes, aligned for its header.
+type Control = [u64; 4];
+
+/// An address as the kernel takes it, and its length.
+fn to_kernel(a: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    // SAFETY: sockaddr_storage is plain C data, for which all zeros is valid.
+    let mut s: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    let len = match a {
+        SocketAddr::V4(a) => {
+            let v4 = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: a.port().to_be(),
+                sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: sockaddr_storage is as large and as aligned as every sockaddr.
+            unsafe { (&raw mut s).cast::<libc::sockaddr_in>().write(v4) };
+            mem::size_of::<libc::sockaddr_in>()
+        }
+        SocketAddr::V6(a) => {
+            let v6 = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: a.port().to_be(),
+                sin6_flowinfo: a.flowinfo(),
+                sin6_addr: libc::in6_addr { s6_addr: a.ip().octets() },
+                sin6_scope_id: a.scope_id(),
+            };
+            // SAFETY: as above.
+            unsafe { (&raw mut s).cast::<libc::sockaddr_in6>().write(v6) };
+            mem::size_of::<libc::sockaddr_in6>()
+        }
+    };
+    (s, len as libc::socklen_t)
+}
+
+fn from_kernel(s: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
+    match libc::c_int::from(s.ss_family) {
+        libc::AF_INET => {
+            // SAFETY: the family says which sockaddr this is, and the storage holds any of them.
+            let a = unsafe { (&raw const *s).cast::<libc::sockaddr_in>().read() };
+            Ok(SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port)).into())
+        }
+        libc::AF_INET6 => {
+            // SAFETY: as above.
+            let a = unsafe { (&raw const *s).cast::<libc::sockaddr_in6>().read() };
+            Ok(SocketAddrV6::new(Ipv6Addr::from(a.sin6_addr.s6_addr), u16::from_be(a.sin6_port), a.sin6_flowinfo, a.sin6_scope_id).into())
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// Send `data` as datagrams of `each` bytes, the last perhaps shorter, in one call.
+pub(crate) fn send_run(s: &UdpSocket, to: SocketAddr, data: &[u8], each: usize) -> io::Result<()> {
+    let each = u16::try_from(each).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let (mut name, name_len) = to_kernel(to);
+    let mut control: Control = [0; 4];
+    let mut part = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
+    // SAFETY: msghdr is plain C data, for which all zeros is valid.
+    let mut m: libc::msghdr = unsafe { mem::zeroed() };
+    m.msg_name = (&raw mut name).cast();
+    m.msg_namelen = name_len;
+    m.msg_iov = &raw mut part;
+    m.msg_iovlen = 1;
+    m.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: CMSG_SPACE and CMSG_LEN only compute. CMSG_FIRSTHDR gives the start of `control`, which
+    // is aligned for a header and has room for one with the two bytes written after it.
+    unsafe {
+        m.msg_controllen = libc::CMSG_SPACE(2) as _;
+        let c = libc::CMSG_FIRSTHDR(&raw const m);
+        (*c).cmsg_level = libc::SOL_UDP;
+        (*c).cmsg_type = libc::UDP_SEGMENT;
+        (*c).cmsg_len = libc::CMSG_LEN(2) as _;
+        libc::CMSG_DATA(c).cast::<u16>().write_unaligned(each);
+    }
+    // SAFETY: every pointer in `m` is to a live local or to `data`, which sendmsg only reads.
+    if unsafe { libc::sendmsg(s.as_raw_fd(), &raw const m, 0) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Receive one datagram, or several of one sender and length end to end.
+pub(crate) fn receive_run(s: &UdpSocket, into: &mut [u8]) -> io::Result<crate::Received> {
+    // SAFETY: sockaddr_storage and msghdr are plain C data, for which all zeros is valid.
+    let (mut name, mut m): (libc::sockaddr_storage, libc::msghdr) = unsafe { (mem::zeroed(), mem::zeroed()) };
+    let mut control: Control = [0; 4];
+    let mut part = libc::iovec { iov_base: into.as_mut_ptr().cast(), iov_len: into.len() };
+    m.msg_name = (&raw mut name).cast();
+    m.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    m.msg_iov = &raw mut part;
+    m.msg_iovlen = 1;
+    m.msg_control = control.as_mut_ptr().cast();
+    m.msg_controllen = mem::size_of::<Control>() as _;
+    // SAFETY: every pointer in `m` is to a live local or to `into`, each with its true length.
+    let n = unsafe { libc::recvmsg(s.as_raw_fd(), &raw mut m, 0) };
+    let len = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    let mut each = len;
+    // SAFETY: after a successful recvmsg `m` describes the control messages the kernel wrote into
+    // `control`, and these macros walk them within its length. UDP_GRO's data is a c_int.
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&raw const m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_UDP && (*c).cmsg_type == libc::UDP_GRO {
+                each = usize::try_from(libc::CMSG_DATA(c).cast::<libc::c_int>().read_unaligned()).unwrap_or(len);
+            }
+            c = libc::CMSG_NXTHDR(&raw const m, c);
+        }
+    }
+    Ok(crate::Received { len, each: each.max(1), from: from_kernel(&name)? })
+}
+
+pub(crate) fn poll<const N: usize>(fds: [Option<BorrowedFd<'_>>; N], at_most: Option<Duration>) -> io::Result<[bool; N]> {
+    // a negative descriptor is one poll passes over
+    let mut all = fds.map(|f| libc::pollfd { fd: f.map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
     // rounded up, so a wait never ends just before the time it was for
     let ms = at_most.map_or(-1, |d| libc::c_int::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX));
-    // SAFETY: `all` is a live array of `all.len()` pollfd, whose descriptors are borrowed and so open.
-    match check(unsafe { libc::poll(all.as_mut_ptr(), all.len() as libc::nfds_t, ms) }) {
-        Ok(_) => Ok(all.iter().map(|f| f.revents != 0).collect()),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(vec![false; fds.len()]),
+    // SAFETY: `all` is a live array of N pollfd, whose descriptors are borrowed and so open.
+    match check(unsafe { libc::poll(all.as_mut_ptr(), N as libc::nfds_t, ms) }) {
+        Ok(_) => Ok(all.map(|f| f.revents != 0)),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok([false; N]),
         Err(e) => Err(e),
     }
 }
