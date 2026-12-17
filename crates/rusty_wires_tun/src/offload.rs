@@ -207,14 +207,16 @@ pub struct Joiner {
     done: Vec<Vec<u8>>,
     /// Frames that may still grow, the oldest first, each of another flow.
     open: Vec<Held>,
-    /// Empty buffers to use again.
+    /// Empty buffers to use again, and how many bytes they hold together.
     spare: Vec<Vec<u8>>,
+    kept: usize,
 }
 
 /// The most flows joined at once. Past it the oldest is let go.
 const FLOWS: usize = 16;
-/// How many empty buffers are kept.
-const SPARE: usize = 64;
+/// How many bytes of empty buffers are kept: two batches' worth. Every one of them may have held 64 KiB
+/// once, and a router has little memory.
+const SPARE: usize = 256 << 10;
 
 /// A frame that may grow.
 #[derive(Debug)]
@@ -273,6 +275,7 @@ impl Joiner {
             Flow::Any => self.close(),
         }
         let mut frame = self.spare.pop().unwrap_or_default();
+        self.kept -= frame.capacity();
         frame.extend_from_slice(&[0; NOTE]);
         frame.extend_from_slice(p);
         match s {
@@ -300,8 +303,9 @@ impl Joiner {
     pub fn write(&mut self, mut write: impl FnMut(&[u8])) {
         for mut f in self.done.drain(..) {
             write(&f);
-            if self.spare.len() < SPARE {
+            if self.kept + f.capacity() <= SPARE {
                 f.clear();
+                self.kept += f.capacity();
                 self.spare.push(f);
             }
         }

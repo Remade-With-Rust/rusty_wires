@@ -175,6 +175,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The right to take the next batch.
+type Turn<'a, S> = MutexGuard<'a, (u64, S)>;
+
 /// One way through the tunnel: who may take the next batch, and whose batch goes out next.
 struct Lane<S> {
     taking: Mutex<(u64, S)>,
@@ -188,12 +191,18 @@ impl<S> Lane<S> {
         Self { taking: Mutex::new((0, state)), turn: Mutex::new((0, 0)), passed: Condvar::new() }
     }
 
-    /// Take a batch, alone. Its number goes to [`Self::put`], which must follow.
-    fn take<T>(&self, f: impl FnOnce(&mut S) -> Option<T>) -> Option<(u64, T)> {
-        let mut t = lock(&self.taking);
-        let got = f(&mut t.1)?;
+    /// Take a batch, alone. Its number goes to [`Self::put`], which must follow. `f` also says whether
+    /// more was waiting. Only then is it another thread's turn; if not, this one keeps it in `turn` for
+    /// its next batch, since waking another costs more than it would help.
+    fn take<'a, T>(&'a self, turn: &mut Option<Turn<'a, S>>, f: impl FnOnce(&mut S) -> Option<(T, bool)>) -> Option<(u64, T)> {
+        let mut t = turn.take().unwrap_or_else(|| lock(&self.taking));
+        let (got, more) = f(&mut t.1)?;
         t.0 += 1;
-        Some((t.0 - 1, got))
+        let n = t.0 - 1;
+        if !more {
+            *turn = Some(t);
+        }
+        Some((n, got))
     }
 
     /// Run `f` when all batches before number `n` are out.
@@ -349,8 +358,9 @@ impl Tunnel {
         let mut sealing: Vec<(usize, SocketAddr, Sealing)> = Vec::new();
         let mut runs: Vec<Run> = Vec::new();
         let mut aside = Aside::default();
+        let mut turn = None;
         loop {
-            let Some((n, ())) = self.outward.take(|mtu_checked| self.take_frames(mtu_checked, &mut frames, &mut read)) else { return };
+            let Some((n, ())) = self.outward.take(&mut turn, |mtu_checked| self.take_frames(mtu_checked, &mut frames, &mut read)) else { return };
             let mtu = self.mtu.load(Relaxed);
             for (at, len) in read.drain(..) {
                 // a frame the kernel got wrong is not one to send
@@ -388,9 +398,10 @@ impl Tunnel {
     }
 
     /// Read what this host sends, up to a batch; where each frame starts in `frames`, and its length.
-    /// None when it is over.
-    fn take_frames(&self, mtu_checked: &mut Duration, frames: &mut [u8], read: &mut Vec<(usize, usize)>) -> Option<()> {
+    /// None when it is over; else whether more may be waiting.
+    fn take_frames(&self, mtu_checked: &mut Duration, frames: &mut [u8], read: &mut Vec<(usize, usize)>) -> Option<((), bool)> {
         let mut used = 0;
+        let mut more = false;
         loop {
             let error = match self.tun.read(&mut frames[used..used + FRAME]) {
                 Ok(0) => io::ErrorKind::WouldBlock.into(),
@@ -400,6 +411,7 @@ impl Tunnel {
                     if used < BATCH && read.len() < MOST {
                         continue;
                     }
+                    more = true;
                     break;
                 }
                 Err(e) => e,
@@ -430,7 +442,7 @@ impl Tunnel {
                 self.with(|d, _| d.set_mtu(mtu as usize));
             }
         }
-        Some(())
+        Some(((), more))
     }
 
     /// From the network to this host.
@@ -442,8 +454,9 @@ impl Tunnel {
         let mut packets: Vec<(usize, usize)> = Vec::new();
         let mut joiner = Joiner::default();
         let mut aside = Aside::default();
+        let mut turn = None;
         loop {
-            let Some((n, sockets)) = self.inward.take(|l| self.take_datagrams(l, &mut datagrams, &mut got)) else { return };
+            let Some((n, sockets)) = self.inward.take(&mut turn, |l| self.take_datagrams(l, &mut datagrams, &mut got)) else { return };
             self.with(|d, now| {
                 for (at, len, from) in got.drain(..) {
                     if let Some(o) = d.prepare_from_network(&mut datagrams[at..at + len], from, now, &mut aside) {
@@ -476,8 +489,9 @@ impl Tunnel {
         }
     }
 
-    /// Receive up to a batch: where each datagram starts, its length and its sender. None when it is over.
-    fn take_datagrams(&self, l: &mut Listening, into: &mut [u8], got: &mut Vec<(usize, usize, SocketAddr)>) -> Option<Arc<Sockets>> {
+    /// Receive up to a batch: where each datagram starts, its length and its sender. None when it
+    /// is over; else whether more may be waiting.
+    fn take_datagrams(&self, l: &mut Listening, into: &mut [u8], got: &mut Vec<(usize, usize, SocketAddr)>) -> Option<(Arc<Sockets>, bool)> {
         l.batches += 1;
         let mut look = l.batches.is_multiple_of(LOOK_EVERY);
         let mut used = 0;
@@ -515,7 +529,7 @@ impl Tunnel {
                 }
             }
             if !got.is_empty() {
-                return Some(l.sockets.clone());
+                return Some((l.sockets.clone(), used >= BATCH));
             }
         }
     }
