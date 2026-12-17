@@ -369,16 +369,16 @@ fn a_recorded_handshake_is_worth_nothing() {
 #[test]
 fn under_a_flood_a_sender_must_prove_its_address_and_a_real_peer_still_gets_in() {
     let mut w = World::pair();
-    let me = key(1).public();
+    let stranger = Identity::new(SecretKey::from_bytes([200; 32]));
+    let to_us = stranger.know(key(1).public());
     // a thousand strangers who know our public key, from addresses that are not theirs
     let flood = |w: &mut World, round: u8| {
         for i in 0..1_000u32 {
             let mut m = [0; INITIATION_LEN];
-            let stranger = SecretKey::from_bytes([200; 32]);
-            let mut eph = [round; 32];
+                        let mut eph = [round; 32];
             eph[..4].copy_from_slice(&i.to_le_bytes());
-            Initiator::start(&stranger, &me, &proto::Psk::NONE, SecretKey::from_bytes(eph), i, Timestamp::default(), &mut m).unwrap();
-            seal_macs(&mut m, &me, &proto::CookieJar::default()).unwrap();
+            Initiator::start(&stranger, &to_us, &proto::Psk::NONE, SecretKey::from_bytes(eph), i, Timestamp::default(), &mut m).unwrap();
+            seal_macs(&mut m, &to_us, &proto::CookieJar::default()).unwrap();
             let from = SocketAddr::from(([203, 0, (i >> 8) as u8, i as u8], 1_000));
             w.on(1, |d, now, out| d.from_network(&mut m, from, now, out));
         }

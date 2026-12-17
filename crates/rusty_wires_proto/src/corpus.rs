@@ -38,7 +38,8 @@ fn hex(b: &[u8]) -> String {
 
 /// One handshake of the corpus, done again.
 struct Pair {
-    responder: PublicKey,
+    responder: Known,
+    responder_itself: Identity,
     initiation: [u8; INITIATION_LEN],
     index: u32,
     a: Session,
@@ -76,7 +77,8 @@ fn every_message_is_wireguards_byte_for_byte() {
 
 fn handshake(f: &mut Fields) -> Pair {
     let line = f.1;
-    let (a, b) = (SecretKey::from_bytes(f.array()), SecretKey::from_bytes(f.array()));
+    let (a, b) = (Identity::new(SecretKey::from_bytes(f.array())), Identity::new(SecretKey::from_bytes(f.array())));
+    let (a_knows, b_knows) = (a.know(b.public()), b.know(a.public()));
     let psk = Psk::new(f.array());
     let (eph_a, eph_b) = (SecretKey::from_bytes(f.array()), SecretKey::from_bytes(f.array()));
     let (index_a, index_b) = (f.index(), f.index());
@@ -85,19 +87,19 @@ fn handshake(f: &mut Fields) -> Pair {
     let jar = CookieJar::default();
 
     let mut init = [0; INITIATION_LEN];
-    let hs = Initiator::start(&a, &b.public(), &psk, eph_a, index_a, stamp, &mut init).unwrap();
-    seal_macs(&mut init, &b.public(), &jar).unwrap();
+    let hs = Initiator::start(&a, &a_knows, &psk, eph_a, index_a, stamp, &mut init).unwrap();
+    seal_macs(&mut init, &a_knows, &jar).unwrap();
     assert_eq!(hex(&init), hex(&want_init), "initiation, line {line}");
 
-    assert_eq!(CookieSecret::new([0; 32]).check(&b.public(), &want_init, b""), Ok(MacCheck::KnowsUs));
-    let got = receive_initiation(&b, &want_init).unwrap();
+    assert_eq!(CookieSecret::new([0; 32]).check(&b, &want_init, b""), Ok(MacCheck::KnowsUs));
+    let got = receive_initiation(&b, &want_init, |k| (*k == b_knows.public()).then_some(&b_knows)).unwrap();
     assert_eq!((got.peer, got.timestamp), (a.public(), stamp), "line {line}");
     let mut resp = [0; RESPONSE_LEN];
     let keys_b = got.respond(&psk, eph_b, index_b, &mut resp).unwrap();
-    seal_macs(&mut resp, &a.public(), &jar).unwrap();
+    seal_macs(&mut resp, &b_knows, &jar).unwrap();
     assert_eq!(hex(&resp), hex(&want_resp), "response, line {line}");
     let keys_a = hs.finish(&want_resp).unwrap();
-    Pair { responder: b.public(), initiation: want_init, index: index_a, a: Session::new(keys_a), b: Session::new(keys_b) }
+    Pair { responder: a_knows, responder_itself: b, initiation: want_init, index: index_a, a: Session::new(keys_a), b: Session::new(keys_b) }
 }
 
 fn cookie(f: &mut Fields, p: &Pair) {
@@ -107,16 +109,16 @@ fn cookie(f: &mut Fields, p: &Pair) {
     let nonce = f.array();
     let (want_reply, want_again): ([u8; COOKIE_REPLY_LEN], [u8; INITIATION_LEN]) = (f.array(), f.array());
     let mut reply = [0; COOKIE_REPLY_LEN];
-    cookie_reply(&secret, &p.responder, &p.initiation, &source, &nonce, &mut reply).unwrap();
+    cookie_reply(&secret, &p.responder.public(), &p.initiation, &source, &nonce, &mut reply).unwrap();
     assert_eq!(hex(&reply), hex(&want_reply), "cookie reply, line {line}");
 
     let mut jar = CookieJar::default();
     let mac1: [u8; 16] = p.initiation[116..132].try_into().unwrap();
-    open_cookie_reply(&want_reply, &p.responder, p.index, &mac1, &mut jar).unwrap();
+    open_cookie_reply(&want_reply, &p.responder.public(), p.index, &mac1, &mut jar).unwrap();
     let mut again = p.initiation;
     seal_macs(&mut again, &p.responder, &jar).unwrap();
     assert_eq!(hex(&again), hex(&want_again), "initiation with a cookie, line {line}");
-    assert_eq!(secret.check(&p.responder, &want_again, &source), Ok(MacCheck::AndItsAddress), "line {line}");
+    assert_eq!(secret.check(&p.responder_itself, &want_again, &source), Ok(MacCheck::AndItsAddress), "line {line}");
 }
 
 fn packet(f: &mut Fields, p: &mut Pair) {

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use rusty_wires_proto::{CookieJar, Initiator, Keys, Psk, PublicKey, REJECT_AFTER_MESSAGES, REKEY_AFTER_MESSAGES, Session, Timestamp};
+use rusty_wires_proto::{CookieJar, Initiator, Keys, Known, Psk, PublicKey, REJECT_AFTER_MESSAGES, REKEY_AFTER_MESSAGES, Session, Timestamp};
 
 use crate::Now;
 
@@ -87,6 +87,8 @@ impl Timers {
 
 pub(crate) struct Peer {
     pub key: PublicKey,
+    /// The same, made ready for handshakes; none while this side has no key of its own.
+    pub known: Option<Known>,
     pub preshared_key: [u8; 32],
     pub endpoint: Option<SocketAddr>,
     pub persistent_keepalive: u16,
@@ -117,9 +119,10 @@ pub(crate) struct Peer {
 }
 
 impl Peer {
-    pub fn new(key: PublicKey) -> Self {
+    pub fn new(key: PublicKey, known: Option<Known>) -> Self {
         Self {
             key,
+            known,
             preshared_key: [0; 32],
             endpoint: None,
             persistent_keepalive: 0,

@@ -21,12 +21,14 @@ extern crate std;
 mod corpus;
 mod crypto;
 mod handshake;
+mod identity;
 mod message;
 mod replay;
 mod session;
 
 pub use crypto::{PublicKey, SecretKey};
 pub use handshake::{CookieJar, CookieSecret, Initiator, MacCheck, Received, Timestamp, cookie_reply, open_cookie_reply, receive_initiation, seal_macs};
+pub use identity::{Identity, Known};
 pub use message::{COOKIE_REPLY_LEN, INITIATION_LEN, Kind, RESPONSE_LEN, TRANSPORT_OVERHEAD, kind};
 pub use replay::ReplayWindow;
 pub use session::{Keys, REJECT_AFTER_MESSAGES, REKEY_AFTER_MESSAGES, Session};
@@ -72,6 +74,8 @@ pub enum Error {
     Exhausted,
     /// The output buffer is too small.
     ShortBuffer,
+    /// It proves a public key that is not one of ours.
+    Stranger,
 }
 
 impl core::fmt::Display for Error {
@@ -85,6 +89,7 @@ impl core::fmt::Display for Error {
             Error::Replayed => "its counter was seen before or is too old",
             Error::Exhausted => "the session is used up",
             Error::ShortBuffer => "the buffer is too small",
+            Error::Stranger => "its sender is not a peer",
         })
     }
 }

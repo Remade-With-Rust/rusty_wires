@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use rusty_wires_proto::{
-    COOKIE_REPLY_LEN, CookieSecret, INITIATION_LEN, Initiator, Kind, MacCheck, PublicKey, RESPONSE_LEN, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
+    COOKIE_REPLY_LEN, CookieSecret, INITIATION_LEN, Identity, Initiator, Kind, MacCheck, PublicKey, RESPONSE_LEN, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
     receive_initiation, seal_macs,
 };
 
@@ -54,11 +54,6 @@ pub struct Now {
 
 /// The largest packet a tunnel carries.
 pub const MAX_PACKET: usize = 65_535 - TRANSPORT_OVERHEAD;
-
-struct Identity {
-    secret: SecretKey,
-    public: PublicKey,
-}
 
 /// One tunnel interface.
 pub struct Device<R> {
@@ -100,12 +95,12 @@ impl<R: Random> Device<R> {
 
     /// This side's public key, once it has one.
     pub fn public_key(&self) -> Option<PublicKey> {
-        self.identity.as_ref().map(|i| i.public)
+        self.identity.as_ref().map(Identity::public)
     }
 
     /// This side's private key, for a tool that shows the whole configuration.
     pub fn private_key(&self) -> Option<SecretKey> {
-        self.identity.as_ref().map(|i| i.secret.clone())
+        self.identity.as_ref().map(|i| i.secret().clone())
     }
 
     /// Change the configuration. Sessions that are not touched carry on.
@@ -124,8 +119,8 @@ impl<R: Random> Device<R> {
     }
 
     fn set_identity(&mut self, secret: Option<SecretKey>) {
-        let new = secret.map(|secret| Identity { public: secret.public(), secret });
-        if new.as_ref().map(|i| i.public) == self.public_key() {
+        let new = secret.map(Identity::new);
+        if new.as_ref().map(Identity::public) == self.public_key() {
             return;
         }
         self.identity = new;
@@ -134,6 +129,7 @@ impl<R: Random> Device<R> {
             self.remove(me);
         }
         for p in self.peers.iter_mut().flatten() {
+            p.known = self.identity.as_ref().map(|me| me.know(p.key));
             for i in p.forget() {
                 self.by_index.remove(&i);
             }
@@ -159,7 +155,7 @@ impl<R: Random> Device<R> {
                     self.peers.push(None);
                     self.peers.len() - 1
                 });
-                self.peers[id] = Some(Peer::new(u.key));
+                self.peers[id] = Some(Peer::new(u.key, self.identity.as_ref().map(|me| me.know(u.key))));
                 self.by_key.insert(u.key, id);
                 id
             }
@@ -327,15 +323,16 @@ impl<R: Random> Device<R> {
         if let Some(old) = p.handshake.take() {
             self.by_index.remove(&old.state.index());
         }
+        p.expire_cookie(t);
         let index = self.new_index(id);
         let ephemeral = SecretKey::from_bytes(bytes(&mut self.random));
         let jitter = u64::from(u32::from_le_bytes(bytes(&mut self.random))) % peer::JITTER;
         let (Some(me), Some(p)) = (self.identity.as_ref(), self.peers[id].as_mut()) else { return };
+        let Some(known) = p.known.as_ref() else { return };
         let mut m = [0; INITIATION_LEN];
         // like other implementations, the stamp does not give the clock away to the nanosecond
         let stamp = Timestamp::from_unix(now.unix.as_secs(), now.unix.subsec_nanos() & !0xff_ffff);
-        p.expire_cookie(t);
-        let made = Initiator::start(&me.secret, &p.key, &p.psk(), ephemeral, index, stamp, &mut m).and_then(|state| Ok((state, seal_macs(&mut m, &p.key, &p.cookie)?)));
+        let made = Initiator::start(me, known, &p.psk(), ephemeral, index, stamp, &mut m).and_then(|state| Ok((state, seal_macs(&mut m, known, &p.cookie)?)));
         let Ok((state, mac1)) = made else {
             self.by_index.remove(&index);
             return;
@@ -403,14 +400,14 @@ impl<R: Random> Device<R> {
     /// Whether a handshake message deserves work: it names our key, and under load its sender has
     /// proven its address and not had too many.
     fn admit(&mut self, m: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) -> bool {
-        let Some(me) = self.identity.as_ref().map(|i| i.public) else { return false };
+        let Some(me) = self.identity.as_ref() else { return false };
         let t = ms(now);
         if t >= self.cookies.1 + peer::COOKIE_LIFE {
             self.cookies = (CookieSecret::new(bytes(&mut self.random)), t);
         }
         let (source, len) = source_bytes(from);
         let source = &source[..len];
-        let Ok(proof) = self.cookies.0.check(&me, m, source) else { return false };
+        let Ok(proof) = self.cookies.0.check(me, m, source) else { return false };
         if !self.load.arrived(t) {
             return true;
         }
@@ -419,7 +416,7 @@ impl<R: Random> Device<R> {
         }
         let mut reply = [0; COOKIE_REPLY_LEN];
         let nonce = bytes(&mut self.random);
-        if cookie_reply(&self.cookies.0, &me, m, source, &nonce, &mut reply).is_ok() {
+        if cookie_reply(&self.cookies.0, &me.public(), m, source, &nonce, &mut reply).is_ok() {
             sink.network(from, &reply);
         }
         false
@@ -428,8 +425,13 @@ impl<R: Random> Device<R> {
     fn initiation(&mut self, m: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) {
         let t = ms(now);
         let (Some(me), Ok(m)) = (self.identity.as_ref(), <&[u8; INITIATION_LEN]>::try_from(m)) else { return };
-        let Ok(got) = receive_initiation(&me.secret, m) else { return };
-        let Some(&id) = self.by_key.get(&got.peer) else { return };
+        let mut id = None;
+        let find = |key: &PublicKey| {
+            id = self.by_key.get(key).copied();
+            self.peers[id?].as_ref()?.known.as_ref()
+        };
+        let Ok(got) = receive_initiation(me, m, find) else { return };
+        let Some(id) = id else { return };
         let Some(p) = self.peers[id].as_mut() else { return };
         // only ever a later one than the last, and not a stream of them
         if p.last_stamp.is_some_and(|last| got.timestamp <= last) || p.answered_at.is_some_and(|at| t < at + peer::ANSWER_EVERY) {
@@ -447,8 +449,9 @@ impl<R: Random> Device<R> {
         let ephemeral = SecretKey::from_bytes(bytes(&mut self.random));
         let Some(p) = self.peers[id].as_mut() else { return };
         p.expire_cookie(t);
+        let Some(known) = p.known.as_ref() else { return };
         let mut reply = [0; RESPONSE_LEN];
-        let made = got.respond(&p.psk(), ephemeral, index, &mut reply).and_then(|keys| seal_macs(&mut reply, &p.key, &p.cookie).map(|_| keys));
+        let made = got.respond(&p.psk(), ephemeral, index, &mut reply).and_then(|keys| seal_macs(&mut reply, known, &p.cookie).map(|_| keys));
         let Ok(keys) = made else {
             self.by_index.remove(&index);
             return;

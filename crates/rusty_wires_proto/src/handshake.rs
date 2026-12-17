@@ -3,13 +3,11 @@
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::identity::{Identity, Known, Name};
 use crate::crypto::{PublicKey, SecretKey, TAG, hash, kdf, mac, open, same, seal, xopen, xseal};
 use crate::message::{index, put, take};
 use crate::{COOKIE_REPLY_LEN, Error, INITIATION_LEN, Keys, Kind, Psk, RESPONSE_LEN, kind};
 
-const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
-const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
-const LABEL_MAC1: &[u8] = b"mac1----";
 const LABEL_COOKIE: &[u8] = b"cookie--";
 
 /// The time of an initiation (TAI64N). A responder takes only one later than the last it took
@@ -28,6 +26,11 @@ impl Timestamp {
     }
 }
 
+/// The chaining key's start: the hash of the construction's name ([`crate::identity`] checks it).
+pub(crate) const CHAIN: [u8; 32] = [
+    0x60, 0xe2, 0x6d, 0xae, 0xf3, 0x27, 0xef, 0xc0, 0x2e, 0xc3, 0x35, 0xe2, 0xa0, 0x25, 0xd2, 0xd0, 0x16, 0xeb, 0x42, 0x06, 0xf8, 0x72, 0x77, 0xf5, 0x2d, 0x38, 0xd1, 0x98, 0x8b, 0x78, 0xcd, 0x36,
+];
+
 /// The running chaining key and transcript hash.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct Transcript {
@@ -37,10 +40,8 @@ struct Transcript {
 
 impl Transcript {
     /// Both sides start from the protocol's name and the responder's public key.
-    fn new(responder: &PublicKey) -> Self {
-        let chain = hash(&[CONSTRUCTION]);
-        let h = hash(&[&chain, IDENTIFIER]);
-        Self { chain, hash: hash(&[&h, &responder.0]) }
+    fn new(responder: &Name) -> Self {
+        Self { chain: CHAIN, hash: responder.opening }
     }
     fn absorb(&mut self, data: &[u8]) {
         self.hash = hash(&[&self.hash, data]);
@@ -95,7 +96,7 @@ impl Transcript {
 pub struct Initiator {
     state: Transcript,
     ephemeral: SecretKey,
-    identity: SecretKey,
+    identity: Identity,
     index: u32,
     psk: Psk,
 }
@@ -105,8 +106,8 @@ impl Initiator {
     /// `index` is this side's choice, how the answer will name this handshake. The MACs are not
     /// written yet: [`seal_macs`] does, last.
     pub fn start(
-        identity: &SecretKey,
-        responder: &PublicKey,
+        identity: &Identity,
+        responder: &Known,
         psk: &Psk,
         ephemeral: SecretKey,
         index: u32,
@@ -114,15 +115,15 @@ impl Initiator {
         out: &mut [u8; INITIATION_LEN],
     ) -> Result<Self, Error> {
         out.fill(0);
-        let mut t = Transcript::new(responder);
+        let mut t = Transcript::new(&responder.name);
         let e = ephemeral.public();
         put(out, 0, &1u32.to_le_bytes());
         put(out, 4, &index.to_le_bytes());
         put(out, 8, &e.0);
         t.ephemeral(&e);
-        let key = t.mix_key(&ephemeral.agree(responder)?[..]);
-        t.seal_field(&key, out, 40, &identity.public().0)?;
-        let key = t.mix_key(&identity.agree(responder)?[..]);
+        let key = t.mix_key(&ephemeral.agree(&responder.name.public)?[..]);
+        t.seal_field(&key, out, 40, &identity.name.public.0)?;
+        let key = t.mix_key(responder.shared()?);
         t.seal_field(&key, out, 88, &now.0)?;
         Ok(Self { state: t, ephemeral, identity: identity.clone(), index, psk: psk.clone() })
     }
@@ -145,7 +146,7 @@ impl Initiator {
         let e = PublicKey(take(response, 12));
         t.ephemeral(&e);
         t.mix(&self.ephemeral.agree(&e)?[..]);
-        t.mix(&self.identity.agree(&e)?[..]);
+        t.mix(&self.identity.secret.agree(&e)?[..]);
         let key = t.psk(&self.psk);
         t.open_field::<0>(&key, response, 44)?;
         let [send, recv] = t.split();
@@ -165,18 +166,18 @@ pub struct Received {
     pub timestamp: Timestamp,
 }
 
-/// Read an initiation to `identity`. Check its MACs first ([`CookieSecret::check`]): this costs two
-/// X25519 operations.
-pub fn receive_initiation(identity: &SecretKey, m: &[u8; INITIATION_LEN]) -> Result<Received, Error> {
+/// Read an initiation to `identity`. `find` gives the peer a public key is of, if there is one. Check
+/// the MACs first ([`CookieSecret::check`]): this costs an X25519 operation, even for a stranger.
+pub fn receive_initiation<'a>(identity: &Identity, m: &[u8; INITIATION_LEN], find: impl FnOnce(&PublicKey) -> Option<&'a Known>) -> Result<Received, Error> {
     if kind(m) != Some(Kind::Initiation) {
         return Err(Error::Malformed);
     }
-    let mut t = Transcript::new(&identity.public());
+    let mut t = Transcript::new(&identity.name);
     let e = PublicKey(take(m, 8));
     t.ephemeral(&e);
-    let key = t.mix_key(&identity.agree(&e)?[..]);
+    let key = t.mix_key(&identity.secret.agree(&e)?[..]);
     let peer = PublicKey(t.open_field(&key, m, 40)?);
-    let key = t.mix_key(&identity.agree(&peer)?[..]);
+    let key = t.mix_key(find(&peer).ok_or(Error::Stranger)?.shared()?);
     let timestamp = Timestamp(t.open_field(&key, m, 88)?);
     Ok(Received { state: t, ephemeral: e, theirs: index(m, 4), peer, timestamp })
 }
@@ -217,9 +218,9 @@ impl CookieJar {
 
 /// Write the two MACs that end a handshake message to `receiver`: the last step before it is sent.
 /// Returns the first, which a cookie reply to this message is bound to.
-pub fn seal_macs(message: &mut [u8], receiver: &PublicKey, jar: &CookieJar) -> Result<[u8; 16], Error> {
+pub fn seal_macs(message: &mut [u8], receiver: &Known, jar: &CookieJar) -> Result<[u8; 16], Error> {
     let end = message.len().checked_sub(32).ok_or(Error::ShortBuffer)?;
-    let mac1 = mac(&hash(&[LABEL_MAC1, &receiver.0]), &[&message[..end]]);
+    let mac1 = mac(&receiver.name.mac1, &[&message[..end]]);
     put(message, end, &mac1);
     let mac2 = jar.cookie.map_or([0; 16], |c| mac(&c, &[&message[..end + 16]]));
     put(message, end + 16, &mac2);
@@ -251,12 +252,12 @@ impl CookieSecret {
     }
 
     /// Check a handshake message's MACs, before anything costly is done for it.
-    pub fn check(&self, identity: &PublicKey, message: &[u8], source: &[u8]) -> Result<MacCheck, Error> {
+    pub fn check(&self, identity: &Identity, message: &[u8], source: &[u8]) -> Result<MacCheck, Error> {
         if !matches!(kind(message), Some(Kind::Initiation | Kind::Response)) {
             return Err(Error::Malformed);
         }
         let end = message.len() - 32;
-        if !same(&mac(&hash(&[LABEL_MAC1, &identity.0]), &[&message[..end]]), &message[end..end + 16]) {
+        if !same(&mac(&identity.name.mac1, &[&message[..end]]), &message[end..end + 16]) {
             return Err(Error::BadMac);
         }
         let proven = same(&mac(&self.cookie(source), &[&message[..end + 16]]), &message[end + 16..]);
@@ -309,31 +310,22 @@ mod tests {
         SecretKey::from_bytes([b; 32])
     }
 
+    fn identity(b: u8) -> Identity {
+        Identity::new(secret(b))
+    }
+
     /// A whole handshake between `a` and `b`, each with its own idea of the pre-shared key.
     fn shake(psk_a: &Psk, psk_b: &Psk) -> Result<(Session, Session), Error> {
-        let (a, b) = (secret(1), secret(2));
+        let (a, b) = (identity(1), identity(2));
         let mut init = [0; INITIATION_LEN];
         let mut resp = [0; RESPONSE_LEN];
-        let hs = Initiator::start(&a, &b.public(), psk_a, secret(3), 0xa1, Timestamp::from_unix(1_000, 5), &mut init)?;
-        let got = receive_initiation(&b, &init)?;
+        let hs = Initiator::start(&a, &a.know(b.public()), psk_a, secret(3), 0xa1, Timestamp::from_unix(1_000, 5), &mut init)?;
+        let known = b.know(a.public());
+        let got = receive_initiation(&b, &init, |k| (*k == a.public()).then_some(&known))?;
         assert_eq!((got.peer, got.timestamp), (a.public(), Timestamp::from_unix(1_000, 5)));
         let kb = got.respond(psk_b, secret(4), 0xb2, &mut resp)?;
         let ka = hs.finish(&resp)?;
         Ok((Session::new(ka), Session::new(kb)))
-    }
-
-    /// The transcript's fixed start, as other implementations carry it precomputed.
-    #[test]
-    fn the_transcript_starts_where_everyones_does() {
-        let chain = hash(&[CONSTRUCTION]);
-        assert_eq!(
-            chain,
-            [96, 226, 109, 174, 243, 39, 239, 192, 46, 195, 53, 226, 160, 37, 210, 208, 22, 235, 66, 6, 248, 114, 119, 245, 45, 56, 209, 152, 139, 120, 205, 54]
-        );
-        assert_eq!(
-            hash(&[&chain, IDENTIFIER]),
-            [34, 17, 179, 97, 8, 26, 197, 102, 105, 18, 67, 219, 69, 138, 213, 50, 45, 156, 108, 102, 34, 147, 232, 183, 14, 225, 156, 101, 186, 7, 158, 243]
-        );
     }
 
     #[test]
@@ -366,23 +358,25 @@ mod tests {
 
     #[test]
     fn no_changed_byte_gets_through() {
-        let (a, b) = (secret(1), secret(2));
+        let (a, b) = (identity(1), identity(2));
+        let known = b.know(a.public());
         let (mut init, mut resp) = ([0; INITIATION_LEN], [0; RESPONSE_LEN]);
-        let hs = Initiator::start(&a, &b.public(), &Psk::NONE, secret(3), 7, Timestamp::default(), &mut init).unwrap();
+        let hs = Initiator::start(&a, &a.know(b.public()), &Psk::NONE, secret(3), 7, Timestamp::default(), &mut init).unwrap();
         // the sender index (4..8) and the MACs are covered by the MACs, not by the handshake
         for i in (0..4).chain(8..116) {
             let mut m = init;
             m[i] ^= 1;
-            assert!(receive_initiation(&b, &m).is_err(), "initiation byte {i}");
+            assert!(receive_initiation(&b, &m, |_| Some(&known)).is_err(), "initiation byte {i}");
         }
-        receive_initiation(&b, &init).unwrap().respond(&Psk::NONE, secret(4), 8, &mut resp).unwrap();
+        receive_initiation(&b, &init, |_| Some(&known)).unwrap().respond(&Psk::NONE, secret(4), 8, &mut resp).unwrap();
         for i in (0..4).chain(8..60) {
             let mut m = resp;
             m[i] ^= 1;
             assert!(hs.finish(&m).is_err(), "response byte {i}");
         }
         assert!(hs.finish(&resp).is_ok(), "the forged ones did not end it");
-        assert!(receive_initiation(&secret(5), &init).is_err(), "not for another peer");
+        assert!(receive_initiation(&identity(5), &init, |_| Some(&known)).is_err(), "not for another peer");
+        assert_eq!(receive_initiation(&b, &init, |_| None).err(), Some(Error::Stranger));
         let (mut x, mut y) = shake(&Psk::NONE, &Psk::NONE).unwrap();
         let mut m = [0u8; 64];
         let n = x.seal(b"twelve bytes", 1420, &mut m).unwrap();
@@ -396,15 +390,16 @@ mod tests {
 
     #[test]
     fn a_cookie_proves_an_address_and_only_that_one() {
-        let (a, b) = (secret(1), secret(2));
+        let (a, b) = (identity(1), identity(2));
+        let to_b = a.know(b.public());
         let cookies = CookieSecret::new([6; 32]);
         let (home, other) = (b"100.64.0.2:51820", b"100.64.0.3:51820");
         let mut jar = CookieJar::default();
         let mut init = [0; INITIATION_LEN];
-        Initiator::start(&a, &b.public(), &Psk::NONE, secret(3), 7, Timestamp::default(), &mut init).unwrap();
-        let mac1 = seal_macs(&mut init, &b.public(), &jar).unwrap();
-        assert_eq!(cookies.check(&b.public(), &init, home), Ok(MacCheck::KnowsUs));
-        assert_eq!(cookies.check(&a.public(), &init, home), Err(Error::BadMac), "meant for someone else");
+        Initiator::start(&a, &a.know(b.public()), &Psk::NONE, secret(3), 7, Timestamp::default(), &mut init).unwrap();
+        let mac1 = seal_macs(&mut init, &to_b, &jar).unwrap();
+        assert_eq!(cookies.check(&b, &init, home), Ok(MacCheck::KnowsUs));
+        assert_eq!(cookies.check(&a, &init, home), Err(Error::BadMac), "meant for someone else");
 
         let mut reply = [0; COOKIE_REPLY_LEN];
         cookie_reply(&cookies, &b.public(), &init, home, &[5; 24], &mut reply).unwrap();
@@ -412,13 +407,13 @@ mod tests {
         assert_eq!(open_cookie_reply(&reply, &b.public(), 7, &[0; 16], &mut jar), Err(Error::BadSeal), "not an answer to ours");
         open_cookie_reply(&reply, &b.public(), 7, &mac1, &mut jar).unwrap();
 
-        seal_macs(&mut init, &b.public(), &jar).unwrap();
-        assert_eq!(cookies.check(&b.public(), &init, home), Ok(MacCheck::AndItsAddress));
-        assert_eq!(cookies.check(&b.public(), &init, other), Ok(MacCheck::KnowsUs));
-        assert_eq!(CookieSecret::new([7; 32]).check(&b.public(), &init, home), Ok(MacCheck::KnowsUs), "the secret changed");
+        seal_macs(&mut init, &to_b, &jar).unwrap();
+        assert_eq!(cookies.check(&b, &init, home), Ok(MacCheck::AndItsAddress));
+        assert_eq!(cookies.check(&b, &init, other), Ok(MacCheck::KnowsUs));
+        assert_eq!(CookieSecret::new([7; 32]).check(&b, &init, home), Ok(MacCheck::KnowsUs), "the secret changed");
         jar.expire();
-        seal_macs(&mut init, &b.public(), &jar).unwrap();
-        assert_eq!(cookies.check(&b.public(), &init, home), Ok(MacCheck::KnowsUs));
+        seal_macs(&mut init, &to_b, &jar).unwrap();
+        assert_eq!(cookies.check(&b, &init, home), Ok(MacCheck::KnowsUs));
     }
 
     #[test]
