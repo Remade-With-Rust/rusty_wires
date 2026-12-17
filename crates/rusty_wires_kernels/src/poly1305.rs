@@ -23,14 +23,20 @@ pub(crate) struct Poly1305 {
     s: [u64; 2],
 }
 
-/// See [`Poly1305::running`].
+/// The sum with its factor in four parts of 32 bits, for a small Arm core.
+///
+/// Measured on a Cortex-A53 (cycles): a 64-bit multiplication takes 2 and its high half 4, and nothing
+/// runs beside them. A 32 by 32 bit one that adds to a 64-bit sum takes 1, and none at all beside a vector
+/// instruction, so long as two in a row do not go to the same sum. Hence twenty of those here where the
+/// 64-bit form has nine of the dear kind.
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Running {
     h: [u64; 3],
-    r0: u64,
-    r1: u64,
-    s1: u64,
+    r: [u32; 4],
+    /// Parts 1 to 3 times 5/4: the clamp leaves them multiples of four, so what they carry past 2^130
+    /// comes back whole.
+    s: [u32; 3],
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -40,14 +46,30 @@ impl Running {
     pub fn block(&mut self, b: &[u8; 16]) {
         let [h0, h1, h2] = self.h;
         let (sum, carry) = (u128::from(h0) | u128::from(h1) << 64).overflowing_add(u128::from_le_bytes(*b));
-        let (h0, h1) = (sum as u64, (sum >> 64) as u64);
-        let h2 = h2 + 1 + u64::from(carry);
-        let d0 = wide(h0, self.r0) + wide(h1, self.s1);
-        let d1 = wide(h0, self.r1) + wide(h1, self.r0) + u128::from(h2 * self.s1) + (d0 >> 64);
-        let d2 = h2 * self.r0 + (d1 >> 64) as u64;
-        let over = (d2 & !3) + (d2 >> 2);
-        let (low, carry) = (u128::from(d0 as u64) | u128::from(d1 as u64) << 64).overflowing_add(u128::from(over));
-        self.h = [low as u64, (low >> 64) as u64, (d2 & 3) + u64::from(carry)];
+        let (low, high) = (sum as u64, (sum >> 64) as u64);
+        let [a0, a1, a2, a3] = [low as u32, (low >> 32) as u32, high as u32, (high >> 32) as u32];
+        // at most 7: what stands at 2^128
+        let a4 = (h2 + 1 + u64::from(carry)) as u32;
+        let ([r0, r1, r2, r3], [s1, s2, s3]) = (self.r, self.s);
+        let by = |x: u32, y: u32| u64::from(x) * u64::from(y);
+
+        // every r is below 2^28 and every s below 2^28.4: four products and the rest stay below 2^63.
+        // Written in columns, so that each sum rests while the others are added to.
+        let (d0, d1, d2, d3) = (by(a0, r0), by(a0, r1), by(a0, r2), by(a0, r3));
+        let (d0, d1, d2, d3) = (d0 + by(a1, s3), d1 + by(a1, r0), d2 + by(a1, r1), d3 + by(a1, r2));
+        let (d0, d1, d2, d3) = (d0 + by(a2, s2), d1 + by(a2, s3), d2 + by(a2, r0), d3 + by(a2, r1));
+        let (d0, d1, d2, d3) = (d0 + by(a3, s1), d1 + by(a3, s2), d2 + by(a3, s3), d3 + by(a3, r0));
+        let (d1, d2, d3, d4) = (d1 + by(a4, s1), d2 + by(a4, s2), d3 + by(a4, s3), by(a4, r0));
+
+        let d1 = d1 + (d0 >> 32);
+        let d2 = d2 + (d1 >> 32);
+        let d3 = d3 + (d2 >> 32);
+        let d4 = d4 + (d3 >> 32);
+        let (low, high) = (u64::from(d0 as u32) | d1 << 32, u64::from(d2 as u32) | d3 << 32);
+        // what is at 2^130 and above comes back five times
+        let over = (d4 & !3) + (d4 >> 2);
+        let (sum, carry) = (u128::from(low) | u128::from(high) << 64).overflowing_add(u128::from(over));
+        self.h = [sum as u64, (sum >> 64) as u64, (d4 & 3) + u64::from(carry)];
     }
 }
 
@@ -89,6 +111,17 @@ impl Poly1305 {
     }
 
     /// `h = (h + block + 2^128) · r mod 2^130 - 5`, for each.
+    #[cfg(target_arch = "aarch64")]
+    fn blocks(&mut self, blocks: &[[u8; 16]]) {
+        let mut sum = self.running();
+        for b in blocks {
+            sum.block(b);
+        }
+        self.resume(&sum);
+    }
+
+    /// `h = (h + block + 2^128) · r mod 2^130 - 5`, for each.
+    #[cfg(not(target_arch = "aarch64"))]
     #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn blocks(&mut self, blocks: &[[u8; 16]]) {
         let [r0, r1] = self.r;
@@ -119,7 +152,8 @@ impl Poly1305 {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     pub fn running(&self) -> Running {
-        Running { h: self.h, r0: self.r[0], r1: self.r[1], s1: self.r[1] + (self.r[1] >> 2) }
+        let r = [self.r[0] as u32, (self.r[0] >> 32) as u32, self.r[1] as u32, (self.r[1] >> 32) as u32];
+        Running { h: self.h, r, s: [1, 2, 3].map(|i| r[i] + (r[i] >> 2)) }
     }
 
     #[cfg(target_arch = "aarch64")]
