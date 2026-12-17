@@ -260,7 +260,8 @@ impl CookieSecret {
         if !same(&mac(&identity.name.mac1, &[&message[..end]]), &message[end..end + 16]) {
             return Err(Error::BadMac);
         }
-        let proven = same(&mac(&self.cookie(source), &[&message[..end + 16]]), &message[end + 16..]);
+        // a sender without a cookie says so with zeros: there is nothing to work out for it
+        let proven = message[end + 16..] != [0; 16] && same(&mac(&self.cookie(source), &[&message[..end + 16]]), &message[end + 16..]);
         Ok(if proven { MacCheck::AndItsAddress } else { MacCheck::KnowsUs })
     }
 }
