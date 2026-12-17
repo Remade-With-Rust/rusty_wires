@@ -17,6 +17,10 @@ pub struct Tun {
     name: String,
 }
 
+/// Frames that may wait to be read. One can be 64 KiB, so the kernel's own 500 is a long wait: on a
+/// router sending 290 Mbit/s it held a ping for 90 ms, and 100 for 25 ms at the same speed.
+const QUEUE: u16 = 100;
+
 impl Tun {
     /// Make the interface `name`, which goes away with this value. Needs `CAP_NET_ADMIN` and the
     /// kernel's `tun` driver.
@@ -30,6 +34,8 @@ impl Tun {
         let name = sys::attach_tun(&file, name)?;
         let tun = Self { file, name };
         tun.set_mtu(mtu)?;
+        // a kernel that will not only makes a busy tunnel slower to answer
+        let _ = sys::set_queue(&tun.name, QUEUE);
         Ok(tun)
     }
 

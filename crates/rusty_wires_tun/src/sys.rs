@@ -63,6 +63,16 @@ pub(crate) fn set_mtu(name: &str, mtu: u32) -> io::Result<()> {
     check(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFMTU as _, &mut r) }).map(drop)
 }
 
+/// How many frames may wait on the interface for this program to read them.
+pub(crate) fn set_queue(name: &str, frames: u16) -> io::Result<()> {
+    let mut r = request(name)?;
+    // the kernel calls it `ifr_qlen`: the same int of the union as the metric
+    r.ifr_ifru.ifru_metric = frames.into();
+    let s = any_socket()?;
+    // SAFETY: the socket is open here, and SIOCSIFTXQLEN reads one ifreq.
+    check(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFTXQLEN as _, &mut r) }).map(drop)
+}
+
 pub(crate) fn mtu(name: &str) -> io::Result<u32> {
     let mut r = request(name)?;
     let s = any_socket()?;
