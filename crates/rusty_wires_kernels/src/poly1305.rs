@@ -6,6 +6,7 @@
 //! code from 384 bytes up. A 1,420-byte seal went from 1.13 to 2.06 us.
 
 /// RFC 8439, section 2.8: each part padded to whole blocks, then both lengths.
+// inlined, as what follows is, so that x86 code compiled for newer processors gets their multiplication
 #[cfg_attr(target_arch = "x86_64", inline(always))]
 pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; 16] {
     let mut mac = Poly1305::new(key);
@@ -42,6 +43,7 @@ impl Poly1305 {
     }
 
     /// Add `data`, with zeros after it up to a whole block.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     pub fn padded(&mut self, data: &[u8]) {
         let (blocks, last) = data.as_chunks::<16>();
         self.blocks(blocks);
@@ -53,11 +55,13 @@ impl Poly1305 {
     }
 
     /// The block that ends a message.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     pub fn lengths(&mut self, aad: usize, data: usize) {
         self.blocks(&[(aad as u128 | (data as u128) << 64).to_le_bytes()]);
     }
 
     /// `h = (h + block + 2^128) · r mod 2^130 - 5`, for each.
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     fn blocks(&mut self, blocks: &[[u8; 16]]) {
         let [r0, r1] = self.r;
         let [mut h0, mut h1, mut h2] = self.h;
@@ -85,6 +89,7 @@ impl Poly1305 {
 
     /// `a * r`, reduced as far as between blocks.
     #[cfg(target_arch = "x86_64")]
+    #[cfg_attr(target_arch = "x86_64", inline(always))]
     pub fn times_r(&self, a: [u64; 3]) -> [u64; 3] {
         let [r0, r1] = self.r;
         let s1 = r1 + (r1 >> 2);
