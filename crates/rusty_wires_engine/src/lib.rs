@@ -14,11 +14,12 @@ mod peer;
 mod routes;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use rusty_wires_proto::{
-    COOKIE_REPLY_LEN, CookieSecret, INITIATION_LEN, Identity, Initiator, Kind, MacCheck, PublicKey, RESPONSE_LEN, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
+    COOKIE_REPLY_LEN, CookieSecret, HEADER, INITIATION_LEN, Identity, Initiator, Kind, MacCheck, PublicKey, RESPONSE_LEN, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
     receive_initiation, seal_macs,
 };
 
@@ -52,6 +53,49 @@ pub struct Now {
     pub unix: Duration,
 }
 
+/// Room to leave before a packet that is sealed in place.
+pub const HEADROOM: usize = HEADER;
+/// Room to leave after it: the most padding, and the tag.
+pub const TAILROOM: usize = 15 + TRANSPORT_OVERHEAD - HEADER;
+
+/// Small random delays. They keep two sides from colliding and hide nothing, so one draw from the
+/// random source, which is a system call, serves many.
+struct Jitter {
+    drawn: [u8; 64],
+    used: usize,
+}
+
+impl Jitter {
+    fn next(&mut self, random: &mut impl Random) -> u64 {
+        if self.used >= self.drawn.len() {
+            random.fill(&mut self.drawn);
+            self.used = 0;
+        }
+        let two = u16::from_le_bytes([self.drawn[self.used], self.drawn[self.used + 1]]);
+        self.used += 2;
+        u64::from(two) % peer::JITTER
+    }
+}
+
+/// A hash for indices this side drew at random: nobody else can choose them to collide, so spreading
+/// their bits is all there is to do.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// The largest packet a tunnel carries.
 pub const MAX_PACKET: usize = 65_535 - TRANSPORT_OVERHEAD;
 
@@ -62,12 +106,13 @@ pub struct Device<R> {
     peers: Vec<Option<Peer>>,
     by_key: HashMap<PublicKey, PeerId>,
     /// Who chose an index for: a handshake, or a session.
-    by_index: HashMap<u32, PeerId>,
+    by_index: HashMap<u32, PeerId, BuildHasherDefault<IndexHasher>>,
     routes: Routes,
     mtu: usize,
     cookies: (CookieSecret, u64),
     load: Load,
     buffer: Vec<u8>,
+    jitter: Jitter,
 }
 
 impl<R: Random> Device<R> {
@@ -79,12 +124,13 @@ impl<R: Random> Device<R> {
             identity: None,
             peers: Vec::new(),
             by_key: HashMap::new(),
-            by_index: HashMap::new(),
+            by_index: HashMap::default(),
             routes: Routes::default(),
             mtu,
             cookies: (secret, 0),
             load: Load::default(),
-            buffer: vec![0; MAX_PACKET + 2 * TRANSPORT_OVERHEAD],
+            buffer: vec![0; HEADROOM + MAX_PACKET + TAILROOM],
+            jitter: Jitter { drawn: [0; 64], used: 64 },
         }
     }
 
@@ -216,19 +262,33 @@ impl<R: Random> Device<R> {
 
     /// A packet from this host, to go out through the tunnel.
     pub fn from_tunnel(&mut self, packet: &[u8], now: Now, sink: &mut impl Sink) {
-        if packet.len() > MAX_PACKET {
-            return;
-        }
-        let Some((_, to, _)) = addresses(packet) else { return };
+        self.with_buffer(packet, |me, room, len| me.from_tunnel_in_place(room, len, now, sink));
+    }
+
+    /// [`Self::from_tunnel`] without a copy: the packet is `len` bytes of `room` from [`HEADROOM`], with
+    /// [`TAILROOM`] after it. It is sealed where it is.
+    pub fn from_tunnel_in_place(&mut self, room: &mut [u8], len: usize, now: Now, sink: &mut impl Sink) {
+        let Some(packet) = room.get(HEADROOM..HEADROOM + len).filter(|_| len <= MAX_PACKET) else { return };
+        let Some(to) = destination(packet) else { return };
         let Some(id) = self.routes.find(to) else { return };
         let Some(p) = self.peers[id].as_mut() else { return };
         if p.waiting.is_empty() && p.can_send(ms(now)) {
-            self.send(id, packet, now, sink);
+            self.send(id, room, len, now, sink);
             self.keep_key_fresh(id, now, sink);
         } else {
             p.wait(packet);
             self.flush(id, now, sink);
         }
+    }
+
+    /// Run `f` on a copy of `packet` with room to seal it.
+    fn with_buffer(&mut self, packet: &[u8], f: impl FnOnce(&mut Self, &mut [u8], usize)) {
+        let mut buffer = core::mem::take(&mut self.buffer);
+        if let Some(to) = buffer.get_mut(HEADROOM..HEADROOM + packet.len()) {
+            to.copy_from_slice(packet);
+            f(self, &mut buffer, packet.len());
+        }
+        self.buffer = buffer;
     }
 
     /// A datagram from the network. It is decrypted where it is.
@@ -326,7 +386,7 @@ impl<R: Random> Device<R> {
         p.expire_cookie(t);
         let index = self.new_index(id);
         let ephemeral = SecretKey::from_bytes(bytes(&mut self.random));
-        let jitter = u64::from(u32::from_le_bytes(bytes(&mut self.random))) % peer::JITTER;
+        let jitter = self.jitter.next(&mut self.random);
         let (Some(me), Some(p)) = (self.identity.as_ref(), self.peers[id].as_mut()) else { return };
         let Some(known) = p.known.as_ref() else { return };
         let mut m = [0; INITIATION_LEN];
@@ -344,19 +404,18 @@ impl<R: Random> Device<R> {
         sink.network(to, &m);
     }
 
-    /// Seal one packet to a peer whose session is good, and send it.
-    fn send(&mut self, id: PeerId, packet: &[u8], now: Now, sink: &mut impl Sink) {
+    /// Seal one packet, in its place in `room`, to a peer whose session is good, and send it.
+    fn send(&mut self, id: PeerId, room: &mut [u8], len: usize, now: Now, sink: &mut impl Sink) {
         let t = ms(now);
-        let jitter = if packet.is_empty() { 0 } else { u64::from(u32::from_le_bytes(bytes(&mut self.random))) % peer::JITTER };
         let Some(p) = self.peers[id].as_mut() else { return };
         let (Some(to), Some(live)) = (p.endpoint, p.current.as_mut()) else { return };
-        let Ok(n) = live.session.seal(packet, self.mtu, &mut self.buffer) else { return };
+        let Ok(n) = live.session.seal_in_place(room, len, self.mtu) else { return };
         p.sent += n as u64;
         p.sent_something(t);
-        if !packet.is_empty() {
-            p.timers.silence.get_or_insert(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + jitter);
+        if len > 0 && p.timers.silence.is_none() {
+            p.timers.silence = Some(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + self.jitter.next(&mut self.random));
         }
-        sink.network(to, &self.buffer[..n]);
+        sink.network(to, &room[..n]);
     }
 
     /// Send what waits for a session, or start a handshake to have one.
@@ -375,7 +434,7 @@ impl<R: Random> Device<R> {
                 return;
             }
             let Some(packet) = p.waiting.pop_front() else { return };
-            self.send(id, &packet, now, sink);
+            self.with_buffer(&packet, |me, room, len| me.send(id, room, len, now, sink));
         }
         self.keep_key_fresh(id, now, sink);
     }
@@ -542,7 +601,7 @@ impl<R: Random> Device<R> {
             p.last_minute = true;
             p.attempts = 0;
         }
-        if let Some((source, _, n)) = addresses(packet).filter(|_| data) {
+        if let Some((source, n)) = source(packet).filter(|_| data) {
             // a peer may only speak for its own addresses
             if n <= packet.len() && self.routes.find(source) == Some(id) {
                 sink.tunnel(&packet[..n]);
@@ -580,16 +639,31 @@ fn source_bytes(a: SocketAddr) -> ([u8; 18], usize) {
     (b, n + 2)
 }
 
-/// Where an IP packet comes from and goes to, and how long it says it is.
-fn addresses(p: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
-    let v4 = |at: usize| <[u8; 4]>::try_from(&p[at..at + 4]).ok().map(IpAddr::from);
-    let v6 = |at: usize| <[u8; 16]>::try_from(&p[at..at + 16]).ok().map(IpAddr::from);
+fn v4(p: &[u8], at: usize) -> Option<IpAddr> {
+    p.get(at..)?.first_chunk::<4>().map(|a| IpAddr::from(*a))
+}
+
+fn v6(p: &[u8], at: usize) -> Option<IpAddr> {
+    p.get(at..)?.first_chunk::<16>().map(|a| IpAddr::from(*a))
+}
+
+/// Where an IP packet goes to.
+fn destination(p: &[u8]) -> Option<IpAddr> {
+    match p.first()? >> 4 {
+        4 => v4(p, 16),
+        6 => v6(p, 24),
+        _ => None,
+    }
+}
+
+/// Where an IP packet comes from, and how long it says it is.
+fn source(p: &[u8]) -> Option<(IpAddr, usize)> {
     match p.first()? >> 4 {
         4 if p.len() >= 20 => {
             let len = usize::from(u16::from_be_bytes([p[2], p[3]]));
-            (len >= 20).then_some((v4(12)?, v4(16)?, len))
+            (len >= 20).then_some((v4(p, 12)?, len))
         }
-        6 if p.len() >= 40 => Some((v6(8)?, v6(24)?, usize::from(u16::from_be_bytes([p[4], p[5]])) + 40)),
+        6 if p.len() >= 40 => Some((v6(p, 8)?, usize::from(u16::from_be_bytes([p[4], p[5]])) + 40)),
         _ => None,
     }
 }

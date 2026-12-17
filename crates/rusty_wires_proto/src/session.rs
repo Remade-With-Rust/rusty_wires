@@ -12,7 +12,8 @@ pub const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
 /// After this many messages the session carries no more.
 pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
 
-const HEADER: usize = 16;
+/// The header before a transport message's packet.
+pub const HEADER: usize = 16;
 
 /// How many zeros end a packet of `len` bytes. One longer than the MTU will be cut into pieces of
 /// it, and it is the last piece that is padded.
@@ -65,10 +66,17 @@ impl Session {
     /// multiple of 16, so its exact length is not seen, but never past `mtu`, the tunnel's own (0
     /// for none): a full packet must still fit its path. An empty one is a keepalive.
     pub fn seal(&mut self, packet: &[u8], mtu: usize, out: &mut [u8]) -> Result<usize, Error> {
+        out.get_mut(HEADER..HEADER + packet.len()).ok_or(Error::ShortBuffer)?.copy_from_slice(packet);
+        self.seal_in_place(out, packet.len(), mtu)
+    }
+
+    /// [`Self::seal`] for a packet that is in `out` already: `packet` bytes of it, after room for the
+    /// [`HEADER`]. Nothing is copied.
+    pub fn seal_in_place(&mut self, out: &mut [u8], packet: usize, mtu: usize) -> Result<usize, Error> {
         if self.sent >= REJECT_AFTER_MESSAGES {
             return Err(Error::Exhausted);
         }
-        let padded = packet.len() + padding(packet.len(), mtu);
+        let padded = packet + padding(packet, mtu);
         let len = padded + TRANSPORT_OVERHEAD;
         let out = out.get_mut(..len).ok_or(Error::ShortBuffer)?;
         let counter = self.sent;
@@ -76,8 +84,7 @@ impl Session {
         put(out, 4, &self.keys.theirs.to_le_bytes());
         put(out, 8, &counter.to_le_bytes());
         let (body, tag) = out[HEADER..].split_at_mut(padded);
-        body[..packet.len()].copy_from_slice(packet);
-        body[packet.len()..].fill(0);
+        body[packet..].fill(0);
         tag.copy_from_slice(&seal(&self.keys.send, counter, &[], body));
         self.sent += 1;
         Ok(len)

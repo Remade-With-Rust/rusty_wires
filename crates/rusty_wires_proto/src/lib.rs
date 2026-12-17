@@ -33,7 +33,7 @@ pub use handshake::{CookieJar, CookieSecret, Initiator, MacCheck, Received, Time
 pub use identity::{Identity, Known};
 pub use message::{COOKIE_REPLY_LEN, INITIATION_LEN, Kind, RESPONSE_LEN, TRANSPORT_OVERHEAD, kind};
 pub use replay::ReplayWindow;
-pub use session::{Keys, REJECT_AFTER_MESSAGES, REKEY_AFTER_MESSAGES, Session};
+pub use session::{HEADER, Keys, REJECT_AFTER_MESSAGES, REKEY_AFTER_MESSAGES, Session};
 
 /// The pre-shared key of one pair of peers.
 #[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]

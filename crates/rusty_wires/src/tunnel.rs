@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
-use rusty_wires_engine::{Device, Now, Random, Sink};
+use rusty_wires_engine::{Device, HEADROOM, MAX_PACKET, Now, Random, Sink, TAILROOM};
 use rusty_wires_tun::{Sockets, Tun, interface_exists, wait};
 
 use crate::tool::CONTROL_DIR;
@@ -146,7 +146,7 @@ impl Tunnel {
     }
 
     fn serve(&mut self, control: &Control) -> io::Result<()> {
-        let mut buffer = vec![0u8; 65_536];
+        let mut buffer = vec![0u8; HEADROOM + MAX_PACKET + TAILROOM];
         let mut mtu_checked = Duration::ZERO;
         loop {
             let now = self.now();
@@ -169,9 +169,9 @@ impl Tunnel {
             let mut wires = Wires { tun: &self.tun, sockets: &self.sockets };
             if ready[0] {
                 for _ in 0..TURN {
-                    match self.tun.read(&mut buffer) {
+                    match self.tun.read(&mut buffer[HEADROOM..HEADROOM + MAX_PACKET]) {
                         Ok(0) => break,
-                        Ok(n) => self.device.from_tunnel(&buffer[..n], now, &mut wires),
+                        Ok(n) => self.device.from_tunnel_in_place(&mut buffer, n, now, &mut wires),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         // the interface was deleted: that is how a tunnel is told to end
                         Err(_) if !interface_exists(self.tun.name()) => return Ok(()),

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use rusty_wires_engine::proto::SecretKey;
-use rusty_wires_engine::{Device, Now, PeerUpdate, Random, Sink, Update};
+use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, Random, Sink, Update};
 
 struct Counting;
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -140,8 +140,8 @@ impl Pair {
         self.packets += 1;
         let now = self.now();
         // as if read from the interface
-        self.buffer[..packet.len()].copy_from_slice(packet);
-        self.devices[side].from_tunnel(&self.buffer[..packet.len()], now, &mut self.out[side]);
+        self.buffer[HEADROOM..HEADROOM + packet.len()].copy_from_slice(packet);
+        self.devices[side].from_tunnel_in_place(&mut self.buffer, packet.len(), now, &mut self.out[side]);
     }
 
     /// What the other side sent last arrives here.
