@@ -80,7 +80,11 @@ func one(t *testing.T, out *bufio.Writer, r *rand.Rand, n int) {
 	}
 	var got MessageInitiation
 	must(t, got.unmarshal(initBytes))
-	if b.dev.ConsumeMessageInitiation(&got) == nil {
+	// only a running peer is answered; starting it would start its timers and queues too
+	b.peer.isRunning.Store(true)
+	taken := b.dev.ConsumeMessageInitiation(&got)
+	b.peer.isRunning.Store(false)
+	if taken == nil {
 		t.Fatal("initiation not taken")
 	}
 	stamp := b.peer.handshake.lastTimestamp

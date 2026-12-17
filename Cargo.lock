@@ -13,6 +13,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "blake2"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,6 +153,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -199,6 +216,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
 name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,9 +237,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_wires"
+version = "0.0.1"
+dependencies = [
+ "getrandom",
+ "rusty_wires_conf",
+ "rusty_wires_engine",
+ "rusty_wires_tun",
+]
+
+[[package]]
+name = "rusty_wires_bench"
+version = "0.0.1"
+dependencies = [
+ "rusty_wires_engine",
+]
+
+[[package]]
 name = "rusty_wires_conf"
 version = "0.0.1"
 dependencies = [
+ "base64ct",
  "rusty_wires_engine",
 ]
 
@@ -232,10 +273,18 @@ name = "rusty_wires_proto"
 version = "0.0.1"
 dependencies = [
  "blake2",
+ "chacha20",
  "chacha20poly1305",
  "subtle",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "rusty_wires_tun"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
