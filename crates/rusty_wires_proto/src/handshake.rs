@@ -343,7 +343,7 @@ mod tests {
         let mut m = [0u8; 256];
         for text in [&b"hello gateway"[..], b"hello home"] {
             let (from, to) = if text.ends_with(b"gateway") { (&mut a, &mut b) } else { (&mut b, &mut a) };
-            let n = from.seal(text, &mut m).unwrap();
+            let n = from.seal(text, 1420, &mut m).unwrap();
             assert_eq!(n, 16 + TRANSPORT_OVERHEAD, "padded: its length says nothing");
             assert!(!m[..n].windows(5).any(|w| w == b"hello"));
             let replay = m;
@@ -353,7 +353,7 @@ mod tests {
             assert_eq!(to.open(&mut replay.clone()[..n]), Err(Error::Replayed));
         }
         // a keepalive is an empty packet
-        let n = a.seal(&[], &mut m).unwrap();
+        let n = a.seal(&[], 1420, &mut m).unwrap();
         assert_eq!((n, b.open(&mut m[..n]).unwrap().len()), (TRANSPORT_OVERHEAD, 0));
     }
 
@@ -385,7 +385,7 @@ mod tests {
         assert!(receive_initiation(&secret(5), &init).is_err(), "not for another peer");
         let (mut x, mut y) = shake(&Psk::NONE, &Psk::NONE).unwrap();
         let mut m = [0u8; 64];
-        let n = x.seal(b"twelve bytes", &mut m).unwrap();
+        let n = x.seal(b"twelve bytes", 1420, &mut m).unwrap();
         for i in 0..n {
             let mut c = m;
             c[i] ^= 1;

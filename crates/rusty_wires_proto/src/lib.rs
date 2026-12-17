@@ -17,6 +17,8 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod corpus;
 mod crypto;
 mod handshake;
 mod message;

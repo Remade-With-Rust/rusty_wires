@@ -1,0 +1,23 @@
+[package]
+name = "rusty_wires"
+description = "A WireGuard tunnel and its tool in pure Rust, in place of wireguard-go and wg"
+repository = "https://github.com/Remade-With-Rust/rusty_wires"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rusty-wires"
+path = "src/main.rs"
+
+[dependencies]
+getrandom = "0.4"
+rusty_wires_conf = { path = "../rusty_wires_conf" }
+rusty_wires_engine = { path = "../rusty_wires_engine" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rusty_wires_tun = { path = "../rusty_wires_tun" }
+
+[lints]
+workspace = true

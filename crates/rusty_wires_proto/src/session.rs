@@ -13,6 +13,14 @@ pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
 
 const HEADER: usize = 16;
 
+/// How many zeros end a packet of `len` bytes. One longer than the MTU will be cut into pieces of
+/// it, and it is the last piece that is padded.
+fn padding(len: usize, mtu: usize) -> usize {
+    let last = if mtu > 0 && len > mtu { len % mtu } else { len };
+    let padded = last.next_multiple_of(16);
+    (if mtu > 0 { padded.min(mtu) } else { padded }) - last
+}
+
 /// What a finished handshake gives its peer: turned into a [`Session`] once it may be used.
 pub struct Keys {
     pub(crate) send: Zeroizing<[u8; 32]>,
@@ -41,18 +49,25 @@ impl Session {
         self.keys.ours
     }
 
+    /// Pretend that many messages were sealed (to reach any counter in a test).
+    #[cfg(test)]
+    pub(crate) fn set_sent(&mut self, sent: u64) {
+        self.sent = sent;
+    }
+
     /// How many messages were sealed.
     pub fn sent(&self) -> u64 {
         self.sent
     }
 
     /// Seal `packet` into `out`; the message's length. The packet is padded with zeros to a
-    /// multiple of 16, so its exact length is not seen. An empty one is a keepalive.
-    pub fn seal(&mut self, packet: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    /// multiple of 16, so its exact length is not seen, but never past `mtu`, the tunnel's own (0
+    /// for none): a full packet must still fit its path. An empty one is a keepalive.
+    pub fn seal(&mut self, packet: &[u8], mtu: usize, out: &mut [u8]) -> Result<usize, Error> {
         if self.sent >= REJECT_AFTER_MESSAGES {
             return Err(Error::Exhausted);
         }
-        let padded = packet.len().next_multiple_of(16);
+        let padded = packet.len() + padding(packet.len(), mtu);
         let len = padded + TRANSPORT_OVERHEAD;
         let out = out.get_mut(..len).ok_or(Error::ShortBuffer)?;
         let counter = self.sent;
@@ -91,5 +106,17 @@ impl Session {
             return Err(Error::Replayed);
         }
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_hides_the_length_but_never_outgrows_the_mtu() {
+        for (len, mtu, pad) in [(0, 1420, 0), (1, 1420, 15), (16, 1420, 0), (1410, 1420, 10), (1420, 1420, 0), (1417, 0, 7), (1421, 1420, 15), (2839, 1420, 1)] {
+            assert_eq!(padding(len, mtu), pad, "{len} at {mtu}");
+        }
     }
 }

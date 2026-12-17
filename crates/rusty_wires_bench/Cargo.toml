@@ -1,0 +1,15 @@
+[package]
+name = "rusty_wires_bench"
+description = "Counts what a packet costs rusty_wires: instructions, allocations and random draws"
+repository = "https://github.com/Remade-With-Rust/rusty_wires"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusty_wires_engine = { path = "../rusty_wires_engine" }
+
+# the counting allocator is the one unsafe thing here
+[lints.rust]
+unsafe_code = "deny"

@@ -1,0 +1,245 @@
+//! What a packet costs. Everything is repeatable to the bit, so the numbers are counts, not times:
+//! run it under `valgrind --tool=callgrind` with `N` and `2N` rounds, and the difference is the cost
+//! of `N` rounds with no start-up in it.
+//!
+//! ```text
+//! rusty_wires_bench count  <traffic> <rounds>   run it (for callgrind), and say nothing of it
+//! rusty_wires_bench census <traffic> <rounds>   allocations and random draws per round
+//! rusty_wires_bench check  <traffic> <rounds>   a hash of every byte that came out
+//! rusty_wires_bench clock  <traffic> <rounds>   nanoseconds per round, the best of many
+//! ```
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use rusty_wires_engine::proto::SecretKey;
+use rusty_wires_engine::{Device, Now, PeerUpdate, Random, Sink, Update};
+
+struct Counting;
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static DRAWS: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: every call goes to the system's allocator unchanged.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Relaxed);
+        ALLOCATED.fetch_add(l.size() as u64, Relaxed);
+        // SAFETY: the caller keeps `alloc`'s contract.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: `p` came from `System` with this layout.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Repeatable. In a real tunnel each draw is a system call.
+struct Dice(u64);
+
+impl Random for Dice {
+    fn fill(&mut self, out: &mut [u8]) {
+        DRAWS.fetch_add(1, Relaxed);
+        for b in out {
+            self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            *b = (self.0 >> 56) as u8;
+        }
+    }
+}
+
+/// One side's output: the last datagram is kept for the other side, packets only counted.
+#[derive(Default)]
+struct Out {
+    datagram: Vec<u8>,
+    datagrams: u64,
+    packets: u64,
+    bytes: u64,
+    hash: Option<u64>,
+}
+
+impl Out {
+    fn see(&mut self, b: &[u8]) {
+        self.bytes += b.len() as u64;
+        if let Some(h) = &mut self.hash {
+            for x in b {
+                *h = (*h ^ u64::from(*x)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+}
+
+impl Sink for Out {
+    fn network(&mut self, _: SocketAddr, d: &[u8]) {
+        self.datagrams += 1;
+        self.datagram.clear();
+        self.datagram.extend_from_slice(d);
+        self.see(d);
+    }
+    fn tunnel(&mut self, p: &[u8]) {
+        self.packets += 1;
+        self.see(p);
+    }
+}
+
+/// Two tunnels with a session between them.
+struct Pair {
+    devices: [Device<Dice>; 2],
+    out: [Out; 2],
+    packets: u64,
+    buffer: Vec<u8>,
+}
+
+fn at(side: usize) -> SocketAddr {
+    SocketAddr::from(([192, 0, 2, side as u8 + 1], 51_820))
+}
+
+impl Pair {
+    /// `others` more peers stand in each side's table, with blocks of many lengths.
+    fn new(others: u32, hash: bool) -> Self {
+        let key = |i: u32| SecretKey::from_bytes(core::array::from_fn(|n| (i.to_le_bytes()[n % 4]).wrapping_add(n as u8 + 1)));
+        let devices = [0, 1].map(|side: u32| {
+            let mut d = Device::new(Dice(u64::from(side) + 1), 1_420);
+            let mut peers = vec![PeerUpdate {
+                endpoint: Some(at(1 - side as usize)),
+                allowed_ips: vec![format!("10.0.0.{}/32", 2 - side).parse().expect("a block")],
+                ..PeerUpdate::new(key(1 - side).public())
+            }];
+            for i in 0..others {
+                let len = 16 + i % 17;
+                peers.push(PeerUpdate { allowed_ips: vec![format!("10.{}.{}.{}/{len}", i % 200, i / 200, i % 251).parse().expect("a block")], ..PeerUpdate::new(key(i + 2).public()) });
+            }
+            let now = Now { steady: Duration::from_secs(1), unix: Duration::from_secs(1_800_000_000) };
+            d.apply(&Update { private_key: Some(Some(key(side))), peers, ..Default::default() }, now, &mut Out::default());
+            d
+        });
+        let hash = hash.then_some(0xcbf2_9ce4_8422_2325);
+        let mut p = Self { devices, out: [Out { hash, ..Out::default() }, Out { hash, ..Out::default() }], packets: 0, buffer: vec![0; 65_536] };
+        // the handshake, the confirmation, and one packet each way
+        p.send(0, &packet(0, 100, 0));
+        for side in [1, 0, 1, 0] {
+            p.deliver(side);
+        }
+        p.round(0, &packet(0, 100, 0));
+        p.round(1, &packet(1, 100, 0));
+        p
+    }
+
+    fn now(&self) -> Now {
+        // ten thousand packets a second
+        let steady = Duration::from_secs(1) + Duration::from_micros(self.packets * 100);
+        Now { steady, unix: Duration::from_secs(1_800_000_000) + steady }
+    }
+
+    fn send(&mut self, side: usize, packet: &[u8]) {
+        self.packets += 1;
+        let now = self.now();
+        // as if read from the interface
+        self.buffer[..packet.len()].copy_from_slice(packet);
+        self.devices[side].from_tunnel(&self.buffer[..packet.len()], now, &mut self.out[side]);
+    }
+
+    /// What the other side sent last arrives here.
+    fn deliver(&mut self, side: usize) {
+        let now = self.now();
+        let mut d = std::mem::take(&mut self.out[1 - side].datagram);
+        if !d.is_empty() {
+            self.devices[side].from_network(&mut d, at(1 - side), now, &mut self.out[side]);
+        }
+        d.clear();
+        // its room goes back to whoever filled it
+        if self.out[1 - side].datagram.is_empty() {
+            self.out[1 - side].datagram = d;
+        }
+    }
+
+    fn round(&mut self, from: usize, packet: &[u8]) {
+        self.send(from, packet);
+        self.deliver(1 - from);
+    }
+}
+
+/// An IPv4 packet of `len` bytes from one side to the other.
+fn packet(from: usize, len: usize, n: u32) -> Vec<u8> {
+    let mut p: Vec<u8> = (0..len).map(|i| (i as u32 * 31 + n * 7) as u8).collect();
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(len as u16).to_be_bytes());
+    p[12..20].copy_from_slice(&[10, 0, 0, from as u8 + 1, 10, 0, 0, 2 - from as u8]);
+    p
+}
+
+/// What goes through: a name, how many other peers there are, and one round's packets.
+const TRAFFIC: [(&str, u32, &[(usize, usize)]); 5] = [
+    // a download: two full packets, one acknowledgement
+    ("download", 0, &[(0, 1_420), (0, 1_420), (1, 52)]),
+    // a full packet one way
+    ("full", 0, &[(0, 1_420)]),
+    // calls and games
+    ("small", 0, &[(0, 160), (1, 160)]),
+    // the mix of an ordinary link
+    ("mixed", 0, &[(0, 576), (1, 52), (0, 1_280), (1, 300), (0, 93)]),
+    // one peer of many
+    ("crowded", 500, &[(0, 160), (1, 160)]),
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let usage = || -> ! {
+        eprintln!("usage: rusty_wires_bench count|census|check|clock <traffic> <rounds>");
+        std::process::exit(2);
+    };
+    let [what, name, rounds] = args.as_slice() else { usage() };
+    let Some((_, others, shape)) = TRAFFIC.iter().find(|t| t.0 == name) else { usage() };
+    let Ok(rounds) = rounds.parse::<u32>() else { usage() };
+    let packets: Vec<(usize, Vec<u8>)> = shape.iter().enumerate().map(|(i, (from, len))| (*from, packet(*from, *len, i as u32))).collect();
+    let mut pair = Pair::new(*others, what == "check");
+    let before = pair.out[0].packets + pair.out[1].packets;
+    let run = |pair: &mut Pair| {
+        for _ in 0..rounds {
+            for (from, p) in &packets {
+                pair.round(*from, p);
+            }
+        }
+    };
+    match what.as_str() {
+        "count" => run(&mut pair),
+        "census" => {
+            let start = [ALLOCATIONS.load(Relaxed), ALLOCATED.load(Relaxed), DRAWS.load(Relaxed)];
+            run(&mut pair);
+            let per = |now: u64, then: u64| (now - then) as f64 / f64::from(rounds) / packets.len() as f64;
+            println!(
+                "{name}: per packet, {:.4} allocations, {:.1} bytes allocated, {:.4} random draws",
+                per(ALLOCATIONS.load(Relaxed), start[0]),
+                per(ALLOCATED.load(Relaxed), start[1]),
+                per(DRAWS.load(Relaxed), start[2])
+            );
+        }
+        "check" => run(&mut pair),
+        "clock" => {
+            // sessions end after three minutes of its own time: a new pair each go
+            let mut best = Duration::MAX;
+            for _ in 0..40 {
+                pair = Pair::new(*others, false);
+                let t = Instant::now();
+                run(&mut pair);
+                best = best.min(t.elapsed());
+            }
+            println!("{name}: {:.1} ns per packet", best.as_nanos() as f64 / f64::from(rounds) / packets.len() as f64);
+        }
+        _ => usage(),
+    }
+    let passed = pair.out[0].packets + pair.out[1].packets - before;
+    let due = u64::from(rounds) * packets.len() as u64;
+    if what != "clock" && passed != due {
+        eprintln!("{passed} of {due} packets came through");
+        std::process::exit(1);
+    }
+    if let (Some(a), Some(b)) = (pair.out[0].hash, pair.out[1].hash) {
+        println!("{name}: {passed} packets, {} bytes, {a:016x} {b:016x}", pair.out[0].bytes + pair.out[1].bytes);
+    }
+}

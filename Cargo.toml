@@ -11,6 +11,10 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# a test is a day of handshakes: worth optimising
+[profile.test]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

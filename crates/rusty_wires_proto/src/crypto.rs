@@ -25,6 +25,10 @@ impl SecretKey {
     pub const fn from_bytes(b: [u8; 32]) -> Self {
         Self(b)
     }
+    /// Its bytes, to store it or show it to its owner.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
     /// Its public half.
     pub fn public(&self) -> PublicKey {
         PublicKey(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(self.0)).to_bytes())

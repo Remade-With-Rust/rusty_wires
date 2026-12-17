@@ -1,0 +1,595 @@
+//! A WireGuard tunnel with everything but the wires: peers, handshakes and when to make them,
+//! key changes, keepalives, roaming, addresses and load. It owns no socket, device, clock or thread:
+//! a host feeds it packets and the time, and it hands back what to send and deliver. A day of a
+//! tunnel's life can therefore be tested in a second.
+//!
+//! The timing follows the protocol's published rules; where they leave a choice, it does what the
+//! WireGuard project's own Go implementation does, so the two behave alike.
+
+#![deny(missing_docs)]
+
+mod config;
+mod load;
+mod peer;
+mod routes;
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use rusty_wires_proto::{
+    COOKIE_REPLY_LEN, CookieSecret, INITIATION_LEN, Initiator, Kind, MacCheck, PublicKey, RESPONSE_LEN, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
+    receive_initiation, seal_macs,
+};
+
+pub use config::{BadPrefix, PeerStatus, PeerUpdate, Prefix, Update};
+pub use rusty_wires_proto as proto;
+
+use load::Load;
+use peer::{Live, Peer, Sent, ms};
+use routes::{PeerId, Routes};
+
+/// A cryptographic random source.
+pub trait Random {
+    /// Fill `out` with random bytes.
+    fn fill(&mut self, out: &mut [u8]);
+}
+
+/// Where the engine's work goes.
+pub trait Sink {
+    /// Send a datagram to a peer.
+    fn network(&mut self, to: SocketAddr, datagram: &[u8]);
+    /// Hand a decrypted packet to this host.
+    fn tunnel(&mut self, packet: &[u8]);
+}
+
+/// The time, both ways a tunnel needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    /// On a clock that only goes forward. Every timer runs on it.
+    pub steady: Duration,
+    /// Since 1970. It orders this side's handshakes, so it should not go back across a restart.
+    pub unix: Duration,
+}
+
+/// The largest packet a tunnel carries.
+pub const MAX_PACKET: usize = 65_535 - TRANSPORT_OVERHEAD;
+
+struct Identity {
+    secret: SecretKey,
+    public: PublicKey,
+}
+
+/// One tunnel interface.
+pub struct Device<R> {
+    random: R,
+    identity: Option<Identity>,
+    peers: Vec<Option<Peer>>,
+    by_key: HashMap<PublicKey, PeerId>,
+    /// Who chose an index for: a handshake, or a session.
+    by_index: HashMap<u32, PeerId>,
+    routes: Routes,
+    mtu: usize,
+    cookies: (CookieSecret, u64),
+    load: Load,
+    buffer: Vec<u8>,
+}
+
+impl<R: Random> Device<R> {
+    /// A tunnel with no key and no peers. `mtu` is its interface's.
+    pub fn new(mut random: R, mtu: usize) -> Self {
+        let secret = CookieSecret::new(bytes(&mut random));
+        Self {
+            random,
+            identity: None,
+            peers: Vec::new(),
+            by_key: HashMap::new(),
+            by_index: HashMap::new(),
+            routes: Routes::default(),
+            mtu,
+            cookies: (secret, 0),
+            load: Load::default(),
+            buffer: vec![0; MAX_PACKET + 2 * TRANSPORT_OVERHEAD],
+        }
+    }
+
+    /// The interface's MTU changed.
+    pub fn set_mtu(&mut self, mtu: usize) {
+        self.mtu = mtu;
+    }
+
+    /// This side's public key, once it has one.
+    pub fn public_key(&self) -> Option<PublicKey> {
+        self.identity.as_ref().map(|i| i.public)
+    }
+
+    /// This side's private key, for a tool that shows the whole configuration.
+    pub fn private_key(&self) -> Option<SecretKey> {
+        self.identity.as_ref().map(|i| i.secret.clone())
+    }
+
+    /// Change the configuration. Sessions that are not touched carry on.
+    pub fn apply(&mut self, update: &Update, now: Now, sink: &mut impl Sink) {
+        if let Some(key) = &update.private_key {
+            self.set_identity(key.clone());
+        }
+        if update.replace_peers {
+            for id in 0..self.peers.len() {
+                self.remove(id);
+            }
+        }
+        for u in &update.peers {
+            self.apply_peer(u, now, sink);
+        }
+    }
+
+    fn set_identity(&mut self, secret: Option<SecretKey>) {
+        let new = secret.map(|secret| Identity { public: secret.public(), secret });
+        if new.as_ref().map(|i| i.public) == self.public_key() {
+            return;
+        }
+        self.identity = new;
+        // nobody can be its own peer, and no session outlives the key it was made with
+        if let Some(me) = self.public_key().and_then(|k| self.by_key.get(&k).copied()) {
+            self.remove(me);
+        }
+        for p in self.peers.iter_mut().flatten() {
+            for i in p.forget() {
+                self.by_index.remove(&i);
+            }
+        }
+    }
+
+    fn apply_peer(&mut self, u: &PeerUpdate, now: Now, sink: &mut impl Sink) {
+        if self.public_key() == Some(u.key) {
+            return;
+        }
+        let known = self.by_key.get(&u.key).copied();
+        if u.remove {
+            if let Some(id) = known {
+                self.remove(id);
+            }
+            return;
+        }
+        let id = match known {
+            Some(id) => id,
+            None if u.update_only => return,
+            None => {
+                let id = self.peers.iter().position(Option::is_none).unwrap_or_else(|| {
+                    self.peers.push(None);
+                    self.peers.len() - 1
+                });
+                self.peers[id] = Some(Peer::new(u.key));
+                self.by_key.insert(u.key, id);
+                id
+            }
+        };
+        if u.replace_allowed_ips {
+            self.routes.remove_peer(id);
+        }
+        for a in &u.allowed_ips {
+            self.routes.insert(*a, id);
+        }
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if let Some(k) = u.preshared_key {
+            p.preshared_key = k;
+        }
+        if let Some(e) = u.endpoint {
+            p.endpoint = Some(e);
+        }
+        if let Some(secs) = u.persistent_keepalive {
+            let turned_on = p.persistent_keepalive == 0 && secs != 0;
+            p.persistent_keepalive = secs;
+            if secs == 0 {
+                p.timers.persistent = None;
+            }
+            if turned_on {
+                self.keepalive(id, now, sink);
+            }
+        }
+        // what was waiting for an address to go to can go now
+        self.flush(id, now, sink);
+    }
+
+    fn remove(&mut self, id: PeerId) {
+        if let Some(mut p) = self.peers.get_mut(id).and_then(Option::take) {
+            for i in p.forget() {
+                self.by_index.remove(&i);
+            }
+            self.by_key.remove(&p.key);
+            self.routes.remove_peer(id);
+        }
+    }
+
+    /// Every peer and how it stands.
+    pub fn status(&self) -> impl Iterator<Item = PeerStatus> + '_ {
+        self.peers.iter().enumerate().filter_map(|(id, p)| {
+            let p = p.as_ref()?;
+            Some(PeerStatus {
+                key: p.key,
+                preshared_key: p.preshared_key,
+                endpoint: p.endpoint,
+                allowed_ips: self.routes.of(id),
+                last_handshake: p.last_handshake,
+                received: p.received,
+                sent: p.sent,
+                persistent_keepalive: p.persistent_keepalive,
+            })
+        })
+    }
+
+    /// A packet from this host, to go out through the tunnel.
+    pub fn from_tunnel(&mut self, packet: &[u8], now: Now, sink: &mut impl Sink) {
+        if packet.len() > MAX_PACKET {
+            return;
+        }
+        let Some((_, to, _)) = addresses(packet) else { return };
+        let Some(id) = self.routes.find(to) else { return };
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if p.waiting.is_empty() && p.can_send(ms(now)) {
+            self.send(id, packet, now, sink);
+            self.keep_key_fresh(id, now, sink);
+        } else {
+            p.wait(packet);
+            self.flush(id, now, sink);
+        }
+    }
+
+    /// A datagram from the network. It is decrypted where it is.
+    pub fn from_network(&mut self, datagram: &mut [u8], from: SocketAddr, now: Now, sink: &mut impl Sink) {
+        match kind(datagram) {
+            Some(Kind::Transport) => self.transport(datagram, from, now, sink),
+            Some(Kind::CookieReply) => self.cookie(datagram, now),
+            Some(k @ (Kind::Initiation | Kind::Response)) => {
+                if self.admit(datagram, from, now, sink) {
+                    if k == Kind::Initiation { self.initiation(datagram, from, now, sink) } else { self.response(datagram, from, now, sink) }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// When [`Self::tick`] is next needed, on the steady clock.
+    pub fn next_tick(&self) -> Option<Duration> {
+        self.peers.iter().flatten().filter_map(|p| p.timers.next()).min().map(Duration::from_millis)
+    }
+
+    /// Do what has come due.
+    pub fn tick(&mut self, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        for id in 0..self.peers.len() {
+            let Some(p) = self.peers[id].as_mut() else { continue };
+            if p.timers.next().is_none_or(|due| due > t) {
+                continue;
+            }
+            if peer::fire(&mut p.timers.retransmit, t) {
+                if p.attempts > peer::MAX_ATTEMPTS {
+                    // nobody answers: stop trying until there is something new to send
+                    p.timers.keepalive = None;
+                    p.waiting.clear();
+                    p.timers.forget.get_or_insert(t + peer::FORGET_AFTER);
+                } else {
+                    p.attempts += 1;
+                    self.initiate(id, now, sink);
+                }
+            }
+            let Some(p) = self.peers[id].as_mut() else { continue };
+            if peer::fire(&mut p.timers.keepalive, t) {
+                if core::mem::take(&mut p.another_keepalive) {
+                    p.timers.keepalive = Some(t + peer::KEEPALIVE);
+                }
+                let again = p.timers.keepalive;
+                self.keepalive(id, now, sink);
+                // sending clears the timer; the one owed for what came since stays
+                if let Some(p) = self.peers[id].as_mut() {
+                    p.timers.keepalive = again;
+                }
+            }
+            let Some(p) = self.peers[id].as_mut() else { continue };
+            if peer::fire(&mut p.timers.silence, t) {
+                p.attempts = 0;
+                self.initiate(id, now, sink);
+            }
+            let Some(p) = self.peers[id].as_mut() else { continue };
+            if peer::fire(&mut p.timers.persistent, t) {
+                p.timers.persistent = Some(t + u64::from(p.persistent_keepalive) * 1_000);
+                self.keepalive(id, now, sink);
+            }
+            let Some(p) = self.peers[id].as_mut() else { continue };
+            if peer::fire(&mut p.timers.forget, t) {
+                for i in p.forget() {
+                    self.by_index.remove(&i);
+                }
+            }
+        }
+    }
+
+    /// An index nobody uses.
+    fn new_index(&mut self, id: PeerId) -> u32 {
+        loop {
+            let i = u32::from_le_bytes(bytes(&mut self.random));
+            if let std::collections::hash_map::Entry::Vacant(e) = self.by_index.entry(i) {
+                e.insert(id);
+                return i;
+            }
+        }
+    }
+
+    /// Start a handshake, unless one was started a moment ago.
+    fn initiate(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let Some(p) = self.peers[id].as_mut() else { return };
+        let Some(to) = p.endpoint else { return };
+        if self.identity.is_none() || p.initiated_at.is_some_and(|at| t < at + peer::REKEY_TIMEOUT) {
+            return;
+        }
+        p.initiated_at = Some(t);
+        if let Some(old) = p.handshake.take() {
+            self.by_index.remove(&old.state.index());
+        }
+        let index = self.new_index(id);
+        let ephemeral = SecretKey::from_bytes(bytes(&mut self.random));
+        let jitter = u64::from(u32::from_le_bytes(bytes(&mut self.random))) % peer::JITTER;
+        let (Some(me), Some(p)) = (self.identity.as_ref(), self.peers[id].as_mut()) else { return };
+        let mut m = [0; INITIATION_LEN];
+        // like other implementations, the stamp does not give the clock away to the nanosecond
+        let stamp = Timestamp::from_unix(now.unix.as_secs(), now.unix.subsec_nanos() & !0xff_ffff);
+        p.expire_cookie(t);
+        let made = Initiator::start(&me.secret, &p.key, &p.psk(), ephemeral, index, stamp, &mut m).and_then(|state| Ok((state, seal_macs(&mut m, &p.key, &p.cookie)?)));
+        let Ok((state, mac1)) = made else {
+            self.by_index.remove(&index);
+            return;
+        };
+        p.handshake = Some(Sent { state, mac1 });
+        p.sent_something(t);
+        p.sent += m.len() as u64;
+        p.timers.retransmit = Some(t + peer::REKEY_TIMEOUT + jitter);
+        sink.network(to, &m);
+    }
+
+    /// Seal one packet to a peer whose session is good, and send it.
+    fn send(&mut self, id: PeerId, packet: &[u8], now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let jitter = if packet.is_empty() { 0 } else { u64::from(u32::from_le_bytes(bytes(&mut self.random))) % peer::JITTER };
+        let Some(p) = self.peers[id].as_mut() else { return };
+        let (Some(to), Some(live)) = (p.endpoint, p.current.as_mut()) else { return };
+        let Ok(n) = live.session.seal(packet, self.mtu, &mut self.buffer) else { return };
+        p.sent += n as u64;
+        p.sent_something(t);
+        if !packet.is_empty() {
+            p.timers.silence.get_or_insert(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + jitter);
+        }
+        sink.network(to, &self.buffer[..n]);
+    }
+
+    /// Send what waits for a session, or start a handshake to have one.
+    fn flush(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        loop {
+            let Some(p) = self.peers[id].as_mut() else { return };
+            if p.waiting.is_empty() {
+                break;
+            }
+            if !p.can_send(ms(now)) {
+                // a new reason to reach it: the attempts count from here
+                if p.timers.retransmit.is_none() {
+                    p.attempts = 0;
+                }
+                self.initiate(id, now, sink);
+                return;
+            }
+            let Some(packet) = p.waiting.pop_front() else { return };
+            self.send(id, &packet, now, sink);
+        }
+        self.keep_key_fresh(id, now, sink);
+    }
+
+    /// Send an empty packet, or what waits instead.
+    fn keepalive(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        if let Some(p) = self.peers[id].as_mut().filter(|p| p.waiting.is_empty()) {
+            p.wait(&[]);
+        }
+        self.flush(id, now, sink);
+    }
+
+    /// The side that made a session makes the next one before it runs out.
+    fn keep_key_fresh(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if p.current.as_ref().is_some_and(|l| l.due_for_rekey(ms(now))) {
+            p.attempts = 0;
+            self.initiate(id, now, sink);
+        }
+    }
+
+    /// Whether a handshake message deserves work: it names our key, and under load its sender has
+    /// proven its address and not had too many.
+    fn admit(&mut self, m: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) -> bool {
+        let Some(me) = self.identity.as_ref().map(|i| i.public) else { return false };
+        let t = ms(now);
+        if t >= self.cookies.1 + peer::COOKIE_LIFE {
+            self.cookies = (CookieSecret::new(bytes(&mut self.random)), t);
+        }
+        let (source, len) = source_bytes(from);
+        let source = &source[..len];
+        let Ok(proof) = self.cookies.0.check(&me, m, source) else { return false };
+        if !self.load.arrived(t) {
+            return true;
+        }
+        if proof == MacCheck::AndItsAddress {
+            return self.load.allow(from.ip(), t);
+        }
+        let mut reply = [0; COOKIE_REPLY_LEN];
+        let nonce = bytes(&mut self.random);
+        if cookie_reply(&self.cookies.0, &me, m, source, &nonce, &mut reply).is_ok() {
+            sink.network(from, &reply);
+        }
+        false
+    }
+
+    fn initiation(&mut self, m: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let (Some(me), Ok(m)) = (self.identity.as_ref(), <&[u8; INITIATION_LEN]>::try_from(m)) else { return };
+        let Ok(got) = receive_initiation(&me.secret, m) else { return };
+        let Some(&id) = self.by_key.get(&got.peer) else { return };
+        let Some(p) = self.peers[id].as_mut() else { return };
+        // only ever a later one than the last, and not a stream of them
+        if p.last_stamp.is_some_and(|last| got.timestamp <= last) || p.answered_at.is_some_and(|at| t < at + peer::ANSWER_EVERY) {
+            return;
+        }
+        p.last_stamp = Some(got.timestamp);
+        p.answered_at = Some(t);
+        p.heard(t, from, m.len());
+        // it wants a session too: ours, if one was on its way, is not needed
+        let old = [p.handshake.take().map(|h| h.state.index()), p.next.take().map(|l| l.session.index()), p.previous.take().map(|l| l.session.index())];
+        for i in old.into_iter().flatten() {
+            self.by_index.remove(&i);
+        }
+        let index = self.new_index(id);
+        let ephemeral = SecretKey::from_bytes(bytes(&mut self.random));
+        let Some(p) = self.peers[id].as_mut() else { return };
+        p.expire_cookie(t);
+        let mut reply = [0; RESPONSE_LEN];
+        let made = got.respond(&p.psk(), ephemeral, index, &mut reply).and_then(|keys| seal_macs(&mut reply, &p.key, &p.cookie).map(|_| keys));
+        let Ok(keys) = made else {
+            self.by_index.remove(&index);
+            return;
+        };
+        p.next = Some(Live::new(keys, t, false));
+        p.timers.forget = Some(t + peer::FORGET_AFTER);
+        p.sent_something(t);
+        p.sent += reply.len() as u64;
+        sink.network(from, &reply);
+    }
+
+    fn response(&mut self, m: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let Ok(m) = <&[u8; RESPONSE_LEN]>::try_from(m) else { return };
+        let index = u32::from_le_bytes([m[8], m[9], m[10], m[11]]);
+        let Some(&id) = self.by_index.get(&index) else { return };
+        let Some(p) = self.peers[id].as_mut() else { return };
+        let Some(Ok(keys)) = p.handshake.as_ref().filter(|h| h.state.index() == index).map(|h| h.state.finish(m)) else { return };
+        // the handshake's index is the session's from here on
+        p.handshake = None;
+        p.heard(t, from, m.len());
+        let dropped = if p.next.is_some() {
+            let old = [p.previous.take(), p.current.take()];
+            p.previous = p.next.take();
+            old
+        } else {
+            [core::mem::replace(&mut p.previous, p.current.take()), None]
+        };
+        p.current = Some(Live::new(keys, t, true));
+        p.timers.forget = Some(t + peer::FORGET_AFTER);
+        p.handshake_done(now);
+        for l in dropped.into_iter().flatten() {
+            self.by_index.remove(&l.session.index());
+        }
+        // the other side may send only once it has heard us under the new keys
+        self.keepalive(id, now, sink);
+    }
+
+    fn cookie(&mut self, m: &[u8], now: Now) {
+        let Ok(m) = <&[u8; COOKIE_REPLY_LEN]>::try_from(m) else { return };
+        let index = u32::from_le_bytes([m[4], m[5], m[6], m[7]]);
+        let Some(p) = self.by_index.get(&index).and_then(|id| self.peers[*id].as_mut()) else { return };
+        let Some(h) = p.handshake.as_ref() else { return };
+        if open_cookie_reply(m, &p.key, h.state.index(), &h.mac1, &mut p.cookie).is_ok() {
+            p.cookie_at = ms(now);
+        }
+    }
+
+    fn transport(&mut self, m: &mut [u8], from: SocketAddr, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let index = u32::from_le_bytes([m[4], m[5], m[6], m[7]]);
+        let Some(&id) = self.by_index.get(&index) else { return };
+        let Some(p) = self.peers[id].as_mut() else { return };
+        let len = m.len();
+        let is = |l: &Option<Live>| l.as_ref().is_some_and(|l| l.session.index() == index);
+        let confirms = is(&p.next);
+        let live = if is(&p.current) {
+            p.current.as_mut()
+        } else if confirms {
+            p.next.as_mut()
+        } else if is(&p.previous) {
+            p.previous.as_mut()
+        } else {
+            None
+        };
+        let Some(live) = live.filter(|l| l.usable(t)) else { return };
+        let Ok(packet) = live.session.open(m) else { return };
+        p.heard(t, from, len);
+        if confirms {
+            // the first packet under the keys we answered with: they are in use now
+            let old = core::mem::replace(&mut p.previous, p.current.take());
+            p.current = p.next.take();
+            p.handshake_done(now);
+            if let Some(l) = old {
+                self.by_index.remove(&l.session.index());
+            }
+        }
+        let data = !packet.is_empty();
+        if data {
+            if p.timers.keepalive.is_none() {
+                p.timers.keepalive = Some(t + peer::KEEPALIVE);
+            } else {
+                p.another_keepalive = true;
+            }
+        }
+        let last_call = !p.last_minute && p.current.as_ref().is_some_and(|l| l.about_to_end(t));
+        if last_call {
+            p.last_minute = true;
+            p.attempts = 0;
+        }
+        if let Some((source, _, n)) = addresses(packet).filter(|_| data) {
+            // a peer may only speak for its own addresses
+            if n <= packet.len() && self.routes.find(source) == Some(id) {
+                sink.tunnel(&packet[..n]);
+            }
+        }
+        if confirms {
+            self.flush(id, now, sink);
+        }
+        if last_call {
+            self.initiate(id, now, sink);
+        }
+    }
+}
+
+fn bytes<const N: usize>(r: &mut impl Random) -> [u8; N] {
+    let mut b = [0; N];
+    r.fill(&mut b);
+    b
+}
+
+/// An address and port as bytes, for the cookie made from them.
+fn source_bytes(a: SocketAddr) -> ([u8; 18], usize) {
+    let mut b = [0; 18];
+    let n = match a.ip() {
+        IpAddr::V4(ip) => {
+            b[..4].copy_from_slice(&ip.octets());
+            4
+        }
+        IpAddr::V6(ip) => {
+            b[..16].copy_from_slice(&ip.octets());
+            16
+        }
+    };
+    b[n..n + 2].copy_from_slice(&a.port().to_be_bytes());
+    (b, n + 2)
+}
+
+/// Where an IP packet comes from and goes to, and how long it says it is.
+fn addresses(p: &[u8]) -> Option<(IpAddr, IpAddr, usize)> {
+    let v4 = |at: usize| <[u8; 4]>::try_from(&p[at..at + 4]).ok().map(IpAddr::from);
+    let v6 = |at: usize| <[u8; 16]>::try_from(&p[at..at + 16]).ok().map(IpAddr::from);
+    match p.first()? >> 4 {
+        4 if p.len() >= 20 => {
+            let len = usize::from(u16::from_be_bytes([p[2], p[3]]));
+            (len >= 20).then_some((v4(12)?, v4(16)?, len))
+        }
+        6 if p.len() >= 40 => Some((v6(8)?, v6(24)?, usize::from(u16::from_be_bytes([p[4], p[5]])) + 40)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,18 @@
+[package]
+name = "rusty_wires_tun"
+description = "The Linux tunnel interface and marked UDP sockets under rusty_wires"
+repository = "https://github.com/Remade-With-Rust/rusty_wires"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+# The workspace forbids unsafe code; this crate is where its system calls live.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
