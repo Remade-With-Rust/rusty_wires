@@ -161,6 +161,14 @@ impl Pair {
     fn round(&mut self, from: usize, packet: &[u8]) {
         self.send(from, packet);
         self.deliver(1 - from);
+        // a host asks for the time left, and for what is due, once for a few dozen packets
+        if self.packets % 32 == 0 {
+            let now = self.now();
+            for (d, out) in self.devices.iter_mut().zip(&mut self.out) {
+                std::hint::black_box(d.next_tick());
+                d.tick(now, out);
+            }
+        }
     }
 }
 
