@@ -131,14 +131,14 @@ impl F {
         reduce([r0, r1, r2, r3, r4, r5, r6, r7])
     }
 
-    /// Times a small number.
+    /// Times a small number, plus another, in one go.
     #[inline(always)]
-    fn times(self, n: u32) -> F {
+    fn times_plus(self, n: u32, o: F) -> F {
         let a = self.0;
-        let (r0, c) = mac(a[0], n as u64, 0, 0);
-        let (r1, c) = mac(a[1], n as u64, c, 0);
-        let (r2, c) = mac(a[2], n as u64, c, 0);
-        let (r3, c) = mac(a[3], n as u64, c, 0);
+        let (r0, c) = mac(a[0], n as u64, o.0[0], 0);
+        let (r1, c) = mac(a[1], n as u64, o.0[1], c);
+        let (r2, c) = mac(a[2], n as u64, o.0[2], c);
+        let (r3, c) = mac(a[3], n as u64, o.0[3], c);
         fold([r0, r1, r2, r3], c)
     }
 
@@ -234,7 +234,7 @@ fn ladder(key: &[u8; 32], u: &[u8; 32]) -> (F, F) {
         x3 = da.add(cb).square();
         z3 = da.sub(cb).square().mul(x1);
         x2 = aa.mul(bb);
-        z2 = e.mul(e.times(121_665).add(aa));
+        z2 = e.mul(e.times_plus(121_665, aa));
     }
     // the lowest three bits of every key are zero, so nothing is left to exchange
     (x2, z2)
