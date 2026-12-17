@@ -129,6 +129,8 @@ pub struct PeerStatus {
     pub sent: u64,
     /// Its keepalive interval, seconds; 0 for none.
     pub persistent_keepalive: u16,
+    /// Whether what is sent to it now is protected by a post-quantum key.
+    pub post_quantum: bool,
 }
 
 #[cfg(test)]

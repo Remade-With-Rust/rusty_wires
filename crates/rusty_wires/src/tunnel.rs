@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
 use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len};
-use rusty_wires_engine::{Device, HEADROOM, Now, Random, Sink};
+use rusty_wires_engine::{Device, HEADROOM, Now, PostQuantum, Random, Sink};
 use rusty_wires_tun::offload::{Cut, Joiner, split};
 use rusty_wires_tun::offload;
 use rusty_wires_tun::{LONGEST, MOST, Sockets, Tun, interface_exists, wait};
@@ -55,10 +55,11 @@ impl Random for System {
 }
 
 /// Start `name` in a process of its own, and return once it can be configured.
-pub fn spawn(name: &str) -> Result<(), String> {
+pub fn spawn(name: &str, policy: PostQuantum) -> Result<(), String> {
+    let policy = crate::POLICIES.iter().find(|p| p.1 == policy).map_or("require", |p| p.0);
     let me = std::env::current_exe().map_err(|e| format!("cannot find myself: {e}"))?;
     let mut child = Command::new(me)
-        .args(["--foreground", name])
+        .args(["--foreground", "--post-quantum", policy, name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -254,7 +255,7 @@ struct Engine {
 }
 
 /// Run `name` until its interface is deleted.
-pub fn run(name: &str) -> Result<(), String> {
+pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
     if interface_exists(name) {
         return Err(format!("there is already an interface {name}"));
     }
@@ -262,12 +263,14 @@ pub fn run(name: &str) -> Result<(), String> {
     let name = tun.name().to_owned();
     let sockets = Arc::new(Sockets::bind(0, 0).map_err(|e| format!("cannot open a UDP socket: {e}"))?);
     let control = Control::listen(&name).map_err(|e| format!("cannot listen in {CONTROL_DIR}: {e}"))?;
+    let mut device = Device::new(System, DEFAULT_MTU as usize);
+    device.set_post_quantum(policy);
     let bells = Bell::new().and_then(|a| Ok((a, Bell::new()?)));
     let (bell, moved) = bells.map_err(|e| format!("cannot start: {e}"))?;
     let t = Arc::new(Tunnel {
         tun,
         sockets: RwLock::new(sockets.clone()),
-        device: Mutex::new(Engine { device: Device::new(System, DEFAULT_MTU as usize), alarm: None }),
+        device: Mutex::new(Engine { device, alarm: None }),
         mtu: AtomicUsize::new(DEFAULT_MTU as usize),
         started: Instant::now(),
         bell,
@@ -550,6 +553,7 @@ impl Tunnel {
         }
         let reply = match std::str::from_utf8(&text).map_err(|_| Refused::Invalid).and_then(control::read) {
             Ok(Request::Get) => control::write_get(&self.shown()),
+            Ok(Request::Status) => control::write_status(&self.shown()),
             Ok(Request::Set(u)) => control::answer(self.apply(&u)),
             Err(e) => control::answer(Err(e)),
         };

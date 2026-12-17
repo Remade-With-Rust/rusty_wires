@@ -83,10 +83,15 @@ fn key(i: u8) -> SecretKey {
 impl World {
     /// Two tunnels that know each other; only the first knows where the other is.
     fn pair() -> Self {
+        Self::with([PostQuantum::Off; 2])
+    }
+
+    fn with(policies: [PostQuantum; 2]) -> Self {
         let mut w = World { nodes: vec![], air: BTreeMap::new(), now: 1_000, order: 0, dice: Dice(7), lose_pct: 0, delay: (20, 20), log: vec![] };
         for i in 0..2u8 {
             let at: SocketAddr = format!("192.0.2.{}:51820", i + 1).parse().unwrap();
             let mut dev = Device::new(Dice(100 + u64::from(i)), 1420);
+            dev.set_post_quantum(policies[usize::from(i)]);
             let other = PeerUpdate {
                 preshared_key: Some([9; 32]),
                 endpoint: (i == 0).then(|| "192.0.2.2:51820".parse().unwrap()),
@@ -486,4 +491,246 @@ fn what_is_opened_apart_is_taken_once_and_only_from_a_peer_that_is_still_there()
     let mut m = sent.network[1].1.clone();
     m[20] ^= 1;
     assert!(w.nodes[1].dev.prepare_from_network(&mut m, from, now, &mut out).is_none(), "its session is gone");
+}
+
+// Post-quantum keys. `World::pair` is an ordinary WireGuard on both sides; these are not.
+
+const BOTH: [PostQuantum; 2] = [PostQuantum::Prefer; 2];
+
+impl World {
+    fn protected(&self) -> [bool; 2] {
+        [0, 1].map(|i| self.nodes[i].dev.status().next().unwrap().post_quantum)
+    }
+
+    /// A node restarts: the same configuration, and nothing else of what it knew.
+    fn restart(&mut self, i: usize, policy: PostQuantum) {
+        let mut policies = [PostQuantum::Prefer; 2];
+        policies[i] = policy;
+        let mut fresh = World::with(policies);
+        self.nodes[i].dev = fresh.nodes.remove(i).dev;
+        self.nodes[i].dev.random = Dice(self.now);
+        let to = PeerUpdate { endpoint: Some(self.nodes[1 - i].at), ..PeerUpdate::new(key(1 - i as u8).public()) };
+        self.change(i, to);
+    }
+}
+
+#[test]
+fn no_packet_travels_before_the_tunnel_is_post_quantum() {
+    for first in [0, 1] {
+        let mut w = World::with(BOTH);
+        if first == 1 {
+            w.change(1, PeerUpdate { endpoint: Some(w.nodes[0].at), ..PeerUpdate::new(key(0).public()) });
+        }
+        for n in 0..5 {
+            w.send(first, n);
+        }
+        let t = w.now;
+        while w.nodes[1 - first].got.is_empty() {
+            assert!(w.now < t + 400, "three round trips of 40 ms, and two waits");
+            w.run(w.now + 1);
+        }
+        assert_eq!(w.protected(), [true; 2]);
+        w.after(1);
+        assert_eq!(w.numbers(1 - first), [0, 1, 2, 3, 4]);
+        w.send(1 - first, 9);
+        w.after(1);
+        assert_eq!(w.numbers(first), [9]);
+        assert_eq!((w.count(0, Kind::Initiation, 0) + w.count(1, Kind::Initiation, 0)), 2, "one handshake to agree in, one to use it");
+    }
+}
+
+#[test]
+fn an_ordinary_peer_waits_a_second_once_and_is_not_bothered_again() {
+    for (policies, sender) in [([PostQuantum::Prefer, PostQuantum::Off], 0), ([PostQuantum::Off, PostQuantum::Prefer], 0)] {
+        let mut w = World::with(policies);
+        let t = w.now;
+        w.send(sender, 1);
+        while w.nodes[1].got.is_empty() {
+            assert!(w.now <= t + 1_100);
+            w.run(w.now + 1);
+        }
+        assert_eq!(w.protected(), [false; 2]);
+        // a busy quarter of an hour: nothing waits any more
+        for n in 2..9_000 {
+            w.send(0, n);
+            w.send(1, n);
+            w.run(w.now + 100);
+        }
+        w.after(1);
+        assert_eq!((w.numbers(0).len(), w.numbers(1).len()), (8_998, 8_999));
+        // and then silence
+        w.after(60);
+        let quiet = w.now;
+        w.after(3_600);
+        assert_eq!(w.log.iter().filter(|(t, _, _)| *t > quiet).count(), 0);
+    }
+}
+
+#[test]
+fn a_peer_whose_stamps_are_just_its_clock_is_not_taken_for_one_of_us() {
+    let mut q = quantum::Quantum::default();
+    assert!(q.heard(0x12_3456).is_none() && q.speaks == Speaks::Unknown);
+    q.in_use(None, 1_000);
+    assert_eq!(q.hold_until, 2_000, "a second, not thirty");
+    assert!(q.heard(0).is_none() && q.speaks == Speaks::No);
+    assert!(q.heard(quantum::MARK).is_none() && q.speaks == Speaks::Yes);
+}
+
+#[test]
+fn where_it_is_required_an_ordinary_peer_gets_and_gives_nothing() {
+    for policies in [[PostQuantum::Require, PostQuantum::Off], [PostQuantum::Off, PostQuantum::Require]] {
+        let mut w = World::with(policies);
+        for n in 0..600 {
+            w.send(0, n);
+            w.send(1, n);
+            w.after(1);
+        }
+        assert!(w.nodes[0].got.is_empty() && w.nodes[1].got.is_empty());
+        assert!(w.nodes[0].dev.status().next().unwrap().last_handshake.is_some(), "they did shake hands");
+    }
+    let mut w = World::with([PostQuantum::Require, PostQuantum::Prefer]);
+    w.send(0, 1);
+    w.after(1);
+    assert!(w.numbers(1) == [1] && w.protected() == [true; 2]);
+}
+
+#[test]
+fn a_side_that_restarts_is_protected_again_at_once() {
+    for who in [0, 1] {
+        for speaks_first in [0, 1] {
+            let mut w = World::with(BOTH);
+            w.send(0, 1);
+            w.after(1);
+            w.restart(who, PostQuantum::Prefer);
+            w.nodes[0].got.clear();
+            w.nodes[1].got.clear();
+            let t = w.now;
+            let mut n = 0;
+            while w.nodes[1 - speaks_first].got.is_empty() {
+                assert!(w.now < t + 16_500, "{who} {speaks_first}");
+                w.send(speaks_first, n);
+                n += 1;
+                w.run(w.now + 100);
+            }
+            if who == speaks_first {
+                assert!(w.now < t + 500, "nobody has to notice anything first");
+            }
+            assert_eq!(w.protected(), [true; 2]);
+        }
+    }
+}
+
+#[test]
+fn a_peer_that_goes_back_to_ordinary_wireguard_is_reached_again() {
+    for speaks_first in [0, 1] {
+        let mut w = World::with(BOTH);
+        w.send(0, 1);
+        w.after(1);
+        w.restart(1, PostQuantum::Off);
+        w.nodes[1].got.clear();
+        w.nodes[0].got.clear();
+        let t = w.now;
+        let mut n = 0;
+        while w.nodes[1 - speaks_first].got.is_empty() {
+            assert!(w.now < t + 50_000, "{speaks_first}");
+            w.send(speaks_first, n);
+            n += 1;
+            w.run(w.now + 100);
+        }
+        assert_eq!(w.protected(), [false; 2], "and it says so");
+    }
+}
+
+#[test]
+fn the_key_is_renewed_every_hour_and_no_packet_is_lost() {
+    let mut w = World::with(BOTH);
+    w.send(0, 0);
+    w.after(1);
+    let mut names = std::collections::BTreeSet::new();
+    for n in 1..36_000 {
+        w.send(0, n);
+        w.send(1, n);
+        w.run(w.now + 500);
+        let of = |i: usize| w.nodes[i].dev.peers[0].as_ref().unwrap().quantum.current.as_ref().map(rusty_wires_pq::Key::name);
+        names.insert(of(0).expect("always one"));
+        assert_eq!(w.protected(), [true; 2]);
+    }
+    w.after(1);
+    assert_eq!((w.numbers(0).len(), w.numbers(1).len()), (35_999, 36_000));
+    assert!((4..=6).contains(&names.len()), "{} keys in five hours", names.len());
+    // once at the start to agree, then every two minutes as ever
+    assert!((150..=153).contains(&(w.count(0, Kind::Initiation, 0) + w.count(1, Kind::Initiation, 0))));
+}
+
+#[test]
+fn what_was_lost_is_offered_again_and_a_late_answer_still_counts() {
+    // nothing large gets through for a while: the sender cannot know that the other side can, and carries on
+    let mut w = World::with(BOTH);
+    let t = w.now;
+    w.send(0, 1);
+    while w.now < t + 5_000 {
+        w.air.retain(|_, (_, _, d)| d.len() < 500);
+        w.run(w.now + 1);
+    }
+    assert_eq!((w.numbers(1), w.protected()), (vec![1], [false; 2]));
+    w.after(10);
+    assert_eq!(w.protected(), [true; 2]);
+    // where it is required, it waits
+    let mut w = World::with([PostQuantum::Require; 2]);
+    w.send(0, 1);
+    let t = w.now;
+    while w.now < t + 60_000 {
+        w.air.retain(|_, (_, _, d)| d.len() < 500);
+        w.run(w.now + 1);
+    }
+    assert!(w.numbers(1).is_empty());
+    w.after(10);
+    assert_eq!((w.numbers(1), w.protected()), (vec![1], [true; 2]));
+}
+
+#[test]
+fn a_day_of_post_quantum_over_a_bad_network() {
+    let mut w = World::with(BOTH);
+    (w.lose_pct, w.delay) = (10, (5, 400));
+    let mut dice = Dice(43);
+    let (mut sent, mut open) = ([0u32; 2], 0u32);
+    let day = w.now + 86_400_000;
+    while w.now < day {
+        let i = (dice.next() % 2) as usize;
+        w.send(i, sent[i]);
+        sent[i] += 1;
+        let pause = match dice.next() % 1_000 {
+            0 => 3_600_000,
+            1..20 => 60_000,
+            _ => dice.next() % 1_000,
+        };
+        w.run(w.now + pause);
+        open += u32::from(w.protected() != [true; 2]);
+    }
+    w.after(60);
+    for i in 0..2 {
+        let mut got = w.numbers(1 - i);
+        let n = got.len();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), n, "nothing twice");
+        let share = n as f64 / f64::from(sent[i]);
+        assert!(sent[i] > 5_000 && (0.86..0.93).contains(&share), "{n} of {}", sent[i]);
+    }
+    assert!(open < (sent[0] + sent[1]) / 50, "{open} of {} moments without it", sent[0] + sent[1]);
+    for n in &w.nodes {
+        assert!(n.dev.by_index.len() <= 4, "nothing piles up: {}", n.dev.by_index.len());
+    }
+}
+
+#[test]
+fn a_configured_preshared_key_still_decides() {
+    let mut w = World::with(BOTH);
+    w.change(1, PeerUpdate { preshared_key: Some([8; 32]), ..PeerUpdate::new(key(0).public()) });
+    w.send(0, 1);
+    w.after(30);
+    assert!(w.numbers(1).is_empty());
+    w.change(1, PeerUpdate { preshared_key: Some([9; 32]), ..PeerUpdate::new(key(0).public()) });
+    w.after(10);
+    assert_eq!((w.numbers(1), w.protected()), (vec![1], [true; 2]));
 }

@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use rusty_wires_proto::{CookieJar, Initiator, Keys, Known, Psk, PublicKey, REJECT_AFTER_MESSAGES, REKEY_AFTER_MESSAGES, Session, Timestamp};
 
+use rusty_wires_pq::Key;
+
 use crate::Now;
+use crate::quantum::Quantum;
 
 // The protocol's times, in milliseconds.
 pub(crate) const REKEY_AFTER: u64 = 120_000;
@@ -40,11 +43,13 @@ pub(crate) struct Live {
     made: u64,
     /// This side started it, so this side replaces it.
     initiator: bool,
+    /// The post-quantum key it was made with.
+    pub quantum: Option<Key>,
 }
 
 impl Live {
-    pub fn new(keys: Keys, now: u64, initiator: bool) -> Self {
-        Self { session: Session::new(keys), made: now, initiator }
+    pub fn new(keys: Keys, now: u64, initiator: bool, quantum: Option<Key>) -> Self {
+        Self { session: Session::new(keys), made: now, initiator, quantum }
     }
     pub fn usable(&self, now: u64) -> bool {
         now < self.made + REJECT_AFTER
@@ -81,11 +86,13 @@ pub(crate) struct Timers {
     pub persistent: Option<u64>,
     /// No new keys for long: wipe the old ones.
     pub forget: Option<u64>,
+    /// Something to do for a post-quantum key.
+    pub quantum: Option<u64>,
 }
 
 impl Default for Timers {
     fn default() -> Self {
-        Self { soonest: u64::MAX, retransmit: None, keepalive: None, silence: None, persistent: None, forget: None }
+        Self { soonest: u64::MAX, retransmit: None, keepalive: None, silence: None, persistent: None, forget: None, quantum: None }
     }
 }
 
@@ -96,7 +103,7 @@ impl Timers {
         Some(due)
     }
     pub fn next(&self) -> Option<u64> {
-        [self.retransmit, self.keepalive, self.silence, self.persistent, self.forget].into_iter().flatten().min()
+        [self.retransmit, self.keepalive, self.silence, self.persistent, self.forget, self.quantum].into_iter().flatten().min()
     }
 }
 
@@ -128,6 +135,8 @@ pub(crate) struct Peer {
     pub another_keepalive: bool,
     pub last_minute: bool,
 
+    pub quantum: Quantum,
+
     pub last_handshake: Option<Duration>,
     pub received: u64,
     pub sent: u64,
@@ -155,14 +164,26 @@ impl Peer {
             timers: Timers::default(),
             another_keepalive: false,
             last_minute: false,
+            quantum: Quantum::default(),
             last_handshake: None,
             received: 0,
             sent: 0,
         }
     }
 
-    pub fn psk(&self) -> Psk {
-        Psk::new(self.preshared_key)
+    /// The pre-shared key for a handshake, with the post-quantum key in it if there is one.
+    pub fn psk(&self, quantum: Option<&Key>) -> Psk {
+        Psk::new(quantum.map_or(self.preshared_key, |k| *k.preshared(&self.preshared_key)))
+    }
+
+    /// Whether the hosts' packets are to wait for a session with a post-quantum key.
+    pub fn holds(&self, now: u64) -> bool {
+        now < self.quantum.hold_until && self.current.as_ref().is_none_or(|l| l.quantum.is_none())
+    }
+
+    /// Set the timer for what is to be done next for a post-quantum key.
+    pub fn arm(&mut self, now: u64) {
+        self.timers.quantum = self.quantum.due(now, self.initiated_at).and_then(|at| self.timers.at(at));
     }
 
     /// The session this side calls `index`.
@@ -221,6 +242,7 @@ impl Peer {
         let mut free: Vec<u32> = self.handshake.take().map(|h| h.state.index()).into_iter().collect();
         free.extend([self.current.take(), self.previous.take(), self.next.take()].into_iter().flatten().map(|l| l.session.index()));
         self.waiting.clear();
+        self.quantum.forget();
         let persistent = self.timers.persistent;
         self.timers = Timers { persistent, soonest: persistent.unwrap_or(u64::MAX), ..Timers::default() };
         self.initiated_at = None;

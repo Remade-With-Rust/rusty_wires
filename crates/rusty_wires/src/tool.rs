@@ -73,6 +73,28 @@ pub fn run(words: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Show which peers are protected by a post-quantum key, of one tunnel or of all.
+pub fn status(interface: Option<&str>) -> Result<(), String> {
+    let all = interface.map_or_else(interfaces, |i| vec![i.to_owned()]);
+    for i in all {
+        let Ok(s) = control::read_get(&ask(&i, "get=status\n\n")?) else {
+            println!("{i}: not a rusty_wires tunnel, or an older one");
+            continue;
+        };
+        for p in &s.peers {
+            let how = if p.post_quantum {
+                "post-quantum"
+            } else if p.last_handshake.is_some() {
+                "NOT post-quantum"
+            } else {
+                "not connected"
+            };
+            println!("{i}\t{}\t{how}", to_base64(&p.key.0));
+        }
+    }
+    Ok(())
+}
+
 /// Print a new secret, and say so when it would land somewhere others can read.
 fn secret(k: &[u8; 32]) {
     #[cfg(unix)]
@@ -344,6 +366,7 @@ mod tests {
             received: 1_536,
             sent: 5 << 20,
             persistent_keepalive: 25,
+            post_quantum: false,
         }
     }
 

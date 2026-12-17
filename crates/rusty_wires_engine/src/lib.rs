@@ -11,6 +11,7 @@
 mod config;
 mod load;
 mod peer;
+mod quantum;
 mod routes;
 
 use std::collections::HashMap;
@@ -24,11 +25,14 @@ use rusty_wires_proto::{
 };
 
 pub use config::{BadPrefix, PeerStatus, PeerUpdate, Prefix, Update};
+pub use quantum::PostQuantum;
 pub use rusty_wires_proto as proto;
 
 use load::Load;
 use peer::{Live, Peer, Sent, ms};
+use quantum::{Speaks, Step};
 use routes::{PeerId, Routes};
+use rusty_wires_pq::{Between, Offer};
 
 /// A cryptographic random source.
 pub trait Random {
@@ -109,6 +113,7 @@ pub struct Device<R> {
     by_index: HashMap<u32, PeerId, BuildHasherDefault<IndexHasher>>,
     routes: Routes,
     mtu: usize,
+    post_quantum: PostQuantum,
     cookies: (CookieSecret, u64),
     load: Load,
     buffer: Vec<u8>,
@@ -129,6 +134,7 @@ impl<R: Random> Device<R> {
             by_index: HashMap::default(),
             routes: Routes::default(),
             mtu,
+            post_quantum: PostQuantum::default(),
             cookies: (secret, 0),
             load: Load::default(),
             buffer: vec![0; HEADROOM + MAX_PACKET + TAILROOM],
@@ -140,6 +146,15 @@ impl<R: Random> Device<R> {
     /// The interface's MTU changed.
     pub fn set_mtu(&mut self, mtu: usize) {
         self.mtu = mtu;
+    }
+
+    /// Whether to agree on post-quantum keys with peers: [`PostQuantum::Prefer`] if nobody says. To be said
+    /// before peers are added; sessions there are carry on as they were made.
+    pub fn set_post_quantum(&mut self, policy: PostQuantum) {
+        self.post_quantum = policy;
+        for p in self.peers.iter_mut().flatten() {
+            p.quantum.policy = policy;
+        }
     }
 
     /// This side's public key, once it has one.
@@ -205,6 +220,9 @@ impl<R: Random> Device<R> {
                     self.peers.len() - 1
                 });
                 self.peers[id] = Some(Peer::new(u.key, self.identity.as_ref().map(|me| me.know(u.key))));
+                if let Some(p) = self.peers[id].as_mut() {
+                    p.quantum.policy = self.post_quantum;
+                }
                 self.by_key.insert(u.key, id);
                 id
             }
@@ -259,6 +277,7 @@ impl<R: Random> Device<R> {
                 received: p.received,
                 sent: p.sent,
                 persistent_keepalive: p.persistent_keepalive,
+                post_quantum: p.current.as_ref().is_some_and(|l| l.quantum.is_some()),
             })
         })
     }
@@ -275,7 +294,7 @@ impl<R: Random> Device<R> {
         let Some(to) = destination(packet) else { return };
         let Some(id) = self.routes.find(to) else { return };
         let Some(p) = self.peers[id].as_mut() else { return };
-        if p.waiting.is_empty() && p.can_send(ms(now)) {
+        if p.waiting.is_empty() && p.can_send(ms(now)) && !p.holds(ms(now)) {
             self.send(id, room, len, now, sink);
             self.keep_key_fresh(id, now, sink);
         } else {
@@ -290,14 +309,14 @@ impl<R: Random> Device<R> {
     pub fn prepare_from_tunnel(&mut self, packet: &[u8], now: Now, sink: &mut impl Sink) -> Option<(SocketAddr, Sealing)> {
         let id = self.routes.find(destination(packet).filter(|_| packet.len() <= MAX_PACKET)?)?;
         let p = self.peers[id].as_mut()?;
-        if !p.waiting.is_empty() || !p.can_send(ms(now)) {
+        if !p.waiting.is_empty() || !p.can_send(ms(now)) || p.holds(ms(now)) {
             p.wait(packet);
             self.flush(id, now, sink);
             return None;
         }
         let (to, live) = (p.endpoint?, p.current.as_mut()?);
         let sealing = live.session.prepare_seal(packet.len(), self.mtu).ok()?;
-        self.sent(id, packet.len(), proto::datagram_len(packet.len(), self.mtu), now);
+        self.sent(id, true, proto::datagram_len(packet.len(), self.mtu), now);
         self.keep_key_fresh(id, now, sink);
         Some((to, sealing))
     }
@@ -417,6 +436,10 @@ impl<R: Random> Device<R> {
                 self.keepalive(id, now, sink);
             }
             let Some(p) = self.peers[id].as_mut() else { continue };
+            if peer::fire(&mut p.timers.quantum, t) {
+                self.quantum_due(id, now, sink);
+            }
+            let Some(p) = self.peers[id].as_mut() else { continue };
             if peer::fire(&mut p.timers.forget, t) {
                 for i in p.forget() {
                     self.by_index.remove(&i);
@@ -462,8 +485,9 @@ impl<R: Random> Device<R> {
         let Some(known) = p.known.as_ref() else { return };
         let mut m = [0; INITIATION_LEN];
         // like other implementations, the stamp does not give the clock away to the nanosecond
-        let stamp = Timestamp::from_unix(now.unix.as_secs(), now.unix.subsec_nanos() & !0xff_ffff);
-        let made = Initiator::start(me, known, &p.psk(), ephemeral, index, stamp, &mut m).and_then(|state| Ok((state, seal_macs(&mut m, known, &p.cookie)?)));
+        // and what is left of it says which post-quantum key this side has, if it makes them
+        let stamp = Timestamp::from_unix(now.unix.as_secs(), now.unix.subsec_nanos() & !0xff_ffff | p.quantum.hint());
+        let made = Initiator::start(me, known, &p.psk(None), ephemeral, index, stamp, &mut m).and_then(|state| Ok((state, seal_macs(&mut m, known, &p.cookie)?)));
         let Ok((state, mac1)) = made else {
             self.by_index.remove(&index);
             return;
@@ -480,18 +504,20 @@ impl<R: Random> Device<R> {
     fn send(&mut self, id: PeerId, room: &mut [u8], len: usize, now: Now, sink: &mut impl Sink) {
         let Some(p) = self.peers[id].as_mut() else { return };
         let (Some(to), Some(live)) = (p.endpoint, p.current.as_mut()) else { return };
+        // our own messages to the peer are no reason to expect one back
+        let data = len > 0 && room[HEADROOM] != quantum::MAGIC[0];
         let Ok(n) = live.session.seal_in_place(room, len, self.mtu) else { return };
-        self.sent(id, len, n, now);
+        self.sent(id, data, n, now);
         sink.network(to, &room[..n]);
     }
 
-    /// Note a packet of `len` bytes gone in a message of `n`.
-    fn sent(&mut self, id: PeerId, len: usize, n: usize, now: Now) {
+    /// Note a message of `n` bytes sent, and whether the hosts' data was in it.
+    fn sent(&mut self, id: PeerId, data: bool, n: usize, now: Now) {
         let t = ms(now);
         let Some(p) = self.peers[id].as_mut() else { return };
         p.sent += n as u64;
         p.sent_something(t);
-        if len > 0 && p.timers.silence.is_none() {
+        if data && p.timers.silence.is_none() {
             p.timers.silence = p.timers.at(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + self.jitter.next(&mut self.random));
         }
         self.soonest = self.soonest.min(p.timers.soonest);
@@ -512,6 +538,9 @@ impl<R: Random> Device<R> {
                 self.initiate(id, now, sink);
                 return;
             }
+            if p.holds(ms(now)) {
+                return;
+            }
             let Some(packet) = p.waiting.pop_front() else { return };
             self.with_buffer(&packet, |me, room, len| me.send(id, room, len, now, sink));
         }
@@ -520,7 +549,13 @@ impl<R: Random> Device<R> {
 
     /// Send an empty packet, or what waits instead.
     fn keepalive(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
-        if let Some(p) = self.peers[id].as_mut().filter(|p| p.waiting.is_empty()) {
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if p.can_send(ms(now)) && p.holds(ms(now)) {
+            // what waits goes later; this need not
+            self.with_buffer(&[], |me, room, len| me.send(id, room, len, now, sink));
+            return self.keep_key_fresh(id, now, sink);
+        }
+        if p.waiting.is_empty() {
             p.wait(&[]);
         }
         self.flush(id, now, sink);
@@ -587,14 +622,16 @@ impl<R: Random> Device<R> {
         let ephemeral = SecretKey::from_bytes(bytes(&mut self.random));
         let Some(p) = self.peers[id].as_mut() else { return };
         p.expire_cookie(t);
+        let [.., a, b, c] = got.timestamp.0;
+        let key = p.quantum.heard(u32::from_be_bytes([0, a, b, c]));
         let Some(known) = p.known.as_ref() else { return };
         let mut reply = [0; RESPONSE_LEN];
-        let made = got.respond(&p.psk(), ephemeral, index, &mut reply).and_then(|keys| seal_macs(&mut reply, known, &p.cookie).map(|_| keys));
+        let made = got.respond(&p.psk(key.as_ref()), ephemeral, index, &mut reply).and_then(|keys| seal_macs(&mut reply, known, &p.cookie).map(|_| keys));
         let Ok(keys) = made else {
             self.by_index.remove(&index);
             return;
         };
-        p.next = Some(Live::new(keys, t, false));
+        p.next = Some(Live::new(keys, t, false, key));
         p.timers.forget = p.timers.at(t + peer::FORGET_AFTER);
         p.sent_something(t);
         p.sent += reply.len() as u64;
@@ -608,7 +645,12 @@ impl<R: Random> Device<R> {
         let index = u32::from_le_bytes([m[8], m[9], m[10], m[11]]);
         let Some(&id) = self.by_index.get(&index) else { return };
         let Some(p) = self.peers[id].as_mut() else { return };
-        let Some(Ok(keys)) = p.handshake.as_ref().filter(|h| h.state.index() == index).map(|h| h.state.finish(m)) else { return };
+        // the key we named, the one before it, or none: whichever the other side still has
+        let mut had = vec![p.quantum.next.clone(), p.quantum.current.clone(), None];
+        had.dedup();
+        let psks: Vec<_> = had.iter().map(|k| p.psk(k.as_ref())).collect();
+        let Some(Ok((keys, which))) = p.handshake.as_ref().filter(|h| h.state.index() == index).map(|h| h.state.finish_with(m, &psks)) else { return };
+        let key = had.swap_remove(which);
         // the handshake's index is the session's from here on
         p.handshake = None;
         p.heard(t, from, m.len());
@@ -619,7 +661,8 @@ impl<R: Random> Device<R> {
         } else {
             [core::mem::replace(&mut p.previous, p.current.take()), None]
         };
-        p.current = Some(Live::new(keys, t, true));
+        p.quantum.in_use(key.as_ref(), t);
+        p.current = Some(Live::new(keys, t, true, key));
         p.timers.forget = p.timers.at(t + peer::FORGET_AFTER);
         p.handshake_done(now);
         for l in dropped.into_iter().flatten() {
@@ -628,6 +671,109 @@ impl<R: Random> Device<R> {
         self.note_timers(id);
         // the other side may send only once it has heard us under the new keys
         self.keepalive(id, now, sink);
+        self.offer(id, now, sink);
+    }
+
+    /// This side made a session: offer the peer a post-quantum key through it, if one is due.
+    fn offer(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let Some(p) = self.peers[id].as_mut() else { return };
+        let Some(live) = p.current.as_ref() else { return };
+        if p.quantum.policy == PostQuantum::Off || (live.quantum.is_some() && t < p.quantum.made + quantum::RENEW) {
+            return;
+        }
+        let round = u32::from_le_bytes(bytes(&mut self.random));
+        let offer = Offer::new(&mut |b: &mut [u8]| self.random.fill(b));
+        // once each session will do for a peer that never answered: it may have learned
+        let repeat = p.quantum.speaks != Speaks::No || p.quantum.policy == PostQuantum::Require;
+        p.quantum.offer = Some(Box::new(quantum::Waiting::new(round, offer, live.quantum.clone(), live.session.index(), repeat, t)));
+        self.send_offer(id, now, sink);
+        self.arm(id, t);
+    }
+
+    fn send_offer(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        let Some(p) = self.peers[id].as_ref() else { return };
+        if let Some(w) = p.quantum.offer.as_ref().filter(|w| p.current.as_ref().is_some_and(|l| l.session.index() == w.session)) {
+            let (round, message) = (w.round, *w.offer.message());
+            self.send_message(id, Step::Offer, round, &message, now, sink);
+        }
+    }
+
+    fn send_message(&mut self, id: PeerId, step: Step, round: u32, message: &[u8; rusty_wires_pq::MESSAGE], now: Now, sink: &mut impl Sink) {
+        if !self.peers[id].as_ref().is_some_and(|p| p.can_send(ms(now))) {
+            return;
+        }
+        for part in quantum::parts(step, round, message, self.mtu) {
+            self.with_buffer(&part, |me, room, len| me.send(id, room, len, now, sink));
+        }
+    }
+
+    fn arm(&mut self, id: PeerId, t: u64) {
+        if let Some(Some(p)) = self.peers.get_mut(id) {
+            p.arm(t);
+        }
+        self.note_timers(id);
+    }
+
+    /// Part of an offer or an answer came through session `index`.
+    fn agree(&mut self, id: PeerId, index: u32, packet: &[u8], now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let Some(me) = self.public_key() else { return };
+        let Some(p) = self.peers[id].as_mut() else { return };
+        let Some((step, round, message)) = quantum::take(&mut p.quantum.inbox, packet) else { return };
+        let before = p.session(index).and_then(|l| l.quantum.clone());
+        let protected = p.current.as_ref().is_some_and(|l| l.quantum.is_some());
+        match step {
+            Step::Offer => {
+                let again = p.quantum.answered.as_ref().filter(|a| a.0 == round).map(|a| a.1);
+                let reply = if let Some(reply) = again {
+                    reply
+                } else {
+                    if p.quantum.answered.as_ref().is_some_and(|a| t < a.2 + quantum::ANSWER_EVERY) {
+                        return;
+                    }
+                    let between = Between { offers: &p.key.0, answers: &me.0, before: before.as_ref() };
+                    let Ok((reply, key)) = rusty_wires_pq::answer(&message, between, &mut |b: &mut [u8]| self.random.fill(b)) else { return };
+                    p.quantum.next = Some(key);
+                    p.quantum.answered = Some(Box::new((round, reply, t)));
+                    p.quantum.answers(protected, t);
+                    reply
+                };
+                self.send_message(id, Step::Answer, round, &reply, now, sink);
+            }
+            Step::Answer => {
+                let Some(w) = p.quantum.offer.take_if(|w| w.round == round) else { return };
+                let between = Between { offers: &me.0, answers: &p.key.0, before: w.before.as_ref() };
+                let Ok(key) = w.offer.finish(&message, between) else { return };
+                p.quantum.next = Some(key);
+                p.quantum.answers(protected, t);
+                // a tunnel that is protected already takes the new key when its session is due
+                p.quantum.upgrade = !protected;
+            }
+        }
+        self.arm(id, t);
+    }
+
+    /// Time for something about a post-quantum key.
+    fn quantum_due(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
+        let t = ms(now);
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if p.quantum.upgrade && p.initiated_at.is_none_or(|at| t >= at + quantum::SPACING) {
+            p.quantum.upgrade = false;
+            p.initiated_at = None;
+            p.attempts = 0;
+            self.initiate(id, now, sink);
+        }
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if p.quantum.offer.as_mut().is_some_and(|w| w.due(t)) {
+            self.send_offer(id, now, sink);
+        }
+        let Some(p) = self.peers[id].as_mut() else { return };
+        if p.quantum.hold_until <= t && p.quantum.hold_until != 0 {
+            p.quantum.give_up();
+            self.flush(id, now, sink);
+        }
+        self.arm(id, t);
     }
 
     fn cookie(&mut self, m: &[u8], now: Now) {
@@ -663,11 +809,15 @@ impl<R: Random> Device<R> {
             let old = core::mem::replace(&mut p.previous, p.current.take());
             p.current = p.next.take();
             p.handshake_done(now);
+            let key = p.current.as_ref().and_then(|l| l.quantum.clone());
+            p.quantum.in_use(key.as_ref(), t);
+            p.arm(t);
             if let Some(l) = old {
                 self.by_index.remove(&l.session.index());
             }
         }
-        let data = !packet.is_empty();
+        let agreeing = packet.starts_with(&quantum::MAGIC) && p.quantum.policy != PostQuantum::Off;
+        let data = !packet.is_empty() && !agreeing;
         if data {
             if p.timers.keepalive.is_none() {
                 p.timers.keepalive = p.timers.at(t + peer::KEEPALIVE);
@@ -682,9 +832,24 @@ impl<R: Random> Device<R> {
             p.attempts = 0;
         }
         // a peer may only speak for its own addresses
-        let ours = source(packet).filter(|(from, n)| *n <= packet.len() && self.routes.find(*from) == Some(id));
-        if confirms {
+        let mut ours = source(packet).filter(|(from, n)| *n <= packet.len() && self.routes.find(*from) == Some(id));
+        let mut release = false;
+        if ours.is_some() && p.session(index).is_some_and(|l| l.quantum.is_none()) {
+            match p.quantum.policy {
+                // the peer does not wait for a post-quantum key, so there is none coming
+                PostQuantum::Prefer if p.holds(t) => {
+                    p.quantum.give_up();
+                    release = true;
+                }
+                PostQuantum::Require => ours = None,
+                _ => {}
+            }
+        }
+        if confirms || release {
             self.flush(id, now, sink);
+        }
+        if agreeing {
+            self.agree(id, index, packet, now, sink);
         }
         if last_call {
             self.initiate(id, now, sink);

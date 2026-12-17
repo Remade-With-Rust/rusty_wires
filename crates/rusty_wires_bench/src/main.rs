@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rusty_wires_engine::proto::SecretKey;
 use rusty_wires_engine::proto::datagram_len;
-use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, Random, Sink, Update};
+use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, PostQuantum, Random, Sink, Update};
 use rusty_wires_tun::offload::{Cut, Joiner, NOTE, split};
 
 struct Counting;
@@ -108,6 +108,7 @@ impl Pair {
         let key = |i: u32| SecretKey::from_bytes(core::array::from_fn(|n| (i.to_le_bytes()[n % 4]).wrapping_add(n as u8 + 1)));
         let devices = [0, 1].map(|side: u32| {
             let mut d = Device::new(Dice(u64::from(side) + 1), 1_420);
+            d.set_post_quantum(PostQuantum::Off);
             let mut peers = vec![PeerUpdate {
                 endpoint: Some(at(1 - side as usize)),
                 allowed_ips: vec![format!("10.0.0.{}/32", 2 - side).parse().expect("a block")],

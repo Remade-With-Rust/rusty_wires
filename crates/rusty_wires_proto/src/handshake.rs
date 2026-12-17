@@ -136,6 +136,11 @@ impl Initiator {
     /// Read the response: the session's keys. A response that is not right leaves the handshake
     /// waiting, so a forged one cannot end it.
     pub fn finish(&self, response: &[u8; RESPONSE_LEN]) -> Result<Keys, Error> {
+        self.finish_with(response, core::slice::from_ref(&self.psk)).map(|(keys, _)| keys)
+    }
+
+    /// [`Self::finish`], when the other side may have used any of `psks`: which it was, too.
+    pub fn finish_with(&self, response: &[u8; RESPONSE_LEN], psks: &[Psk]) -> Result<(Keys, usize), Error> {
         if kind(response) != Some(Kind::Response) {
             return Err(Error::Malformed);
         }
@@ -148,10 +153,15 @@ impl Initiator {
         let [first, second] = agree_two((&self.ephemeral, &e), (&self.identity.secret, &e))?;
         t.mix(&first[..]);
         t.mix(&second[..]);
-        let key = t.psk(&self.psk);
-        t.open_field::<0>(&key, response, 44)?;
-        let [send, recv] = t.split();
-        Ok(Keys { send, recv, theirs: index(response, 4), ours: self.index })
+        for (which, psk) in psks.iter().enumerate() {
+            let mut t = t.clone();
+            let key = t.psk(psk);
+            if t.open_field::<0>(&key, response, 44).is_ok() {
+                let [send, recv] = t.split();
+                return Ok((Keys { send, recv, theirs: index(response, 4), ours: self.index }, which));
+            }
+        }
+        Err(Error::BadSeal)
     }
 }
 

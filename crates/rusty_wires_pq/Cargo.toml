@@ -1,0 +1,20 @@
+[package]
+name = "rusty_wires_pq"
+description = "The post-quantum key agreement behind rusty_wires' pre-shared keys: ML-KEM-1024 beside P-384"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hkdf = { version = "0.13.0", default-features = false }
+ml-kem = { version = "0.3.8", default-features = false, features = ["zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "arithmetic"] }
+sha2 = { version = "0.11.3", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["derive"] }

@@ -17,7 +17,7 @@ WireGuard in pure Rust: the protocol, a tunnel for Linux, and `wg`'s commands. N
 | Configuration files and the control protocol | `rusty_wires_conf` | unit-tested |
 | The Linux interface and sockets | `rusty_wires_tun` | live against the kernel's WireGuard, on x86-64 |
 | The program `rusty-wires` | `rusty_wires` | the same, set up by the real `wg` and `wg-quick` |
-| Post-quantum pre-shared keys | | planned; the API already makes a caller choose one |
+| Post-quantum keys, on by default | `rusty_wires_pq` | live between two rusty_wires, on x86-64 |
 
 Byte-exact means 300 handshakes, 100 cookie exchanges and 3,000 packets, made by unmodified
 [wireguard-go](https://git.zx2c4.com/wireguard-go): every message comes out the same from both roles,
@@ -69,6 +69,25 @@ module is loaded, it uses that and says nothing: start `rusty-wires wg0` and set
 
 As a library, start at `rusty_wires_engine`: it owns no socket, interface or clock. You give it packets
 and the time, and it says what to send.
+
+## Post-quantum
+
+WireGuard's handshake uses X25519, which a large quantum computer would break: traffic recorded today could be
+read then. Two rusty_wires close that by themselves. They connect, agree on a second key inside the tunnel with
+ML-KEM-1024 and P-384 together, and connect again with it as the pre-shared key. Packets wait until that is
+done, and the key is renewed every hour.
+
+| `--post-quantum` | With another rusty_wires | With any other WireGuard |
+|---|---|---|
+| `prefer` (default) | protected | an ordinary tunnel, after waiting a second the first time |
+| `require` | protected, or no traffic | no traffic |
+| `off` | an ordinary tunnel | an ordinary tunnel |
+
+`rusty-wires status` says which peers are protected. For `wg-quick`, set `RUSTY_WIRES_POST_QUANTUM`.
+
+Know its limits. With `prefer`, someone who can drop your packets can force an ordinary tunnel: where that matters,
+use `require`. Who the peers *are* is still proven by X25519, so this protects what is recorded today, not a tunnel
+set up after such a computer exists. The message format may change before 1.0.
 
 ## Safety
 

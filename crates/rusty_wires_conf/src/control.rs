@@ -16,6 +16,9 @@ use crate::key::{from_hex, to_hex};
 pub enum Request {
     /// Show everything.
     Get,
+    /// Show everything, and what only rusty_wires knows: which peers are protected by a post-quantum key.
+    /// Asked for apart, since other tools may not take a line they do not know.
+    Status,
     /// Change something.
     Set(Update),
 }
@@ -55,6 +58,7 @@ pub fn read(text: &str) -> Result<Request, Refused> {
     let mut lines = text.lines().take_while(|l| !l.is_empty());
     match lines.next() {
         Some("get=1") => Ok(Request::Get),
+        Some("get=status") => Ok(Request::Status),
         Some("set=1") => read_set(lines).map(Request::Set),
         _ => Err(Refused::Protocol),
     }
@@ -130,6 +134,15 @@ pub struct Shown {
 
 /// The answer to a `get`, its `errno` included.
 pub fn write_get(s: &Shown) -> String {
+    write(s, false)
+}
+
+/// The answer to a [`Request::Status`].
+pub fn write_status(s: &Shown) -> String {
+    write(s, true)
+}
+
+fn write(s: &Shown, status: bool) -> String {
     let mut o = String::new();
     // writing to a String cannot fail
     if let Some(k) = &s.private_key {
@@ -154,6 +167,9 @@ pub fn write_get(s: &Shown) -> String {
         let _ = writeln!(o, "tx_bytes={}", p.sent);
         let _ = writeln!(o, "rx_bytes={}", p.received);
         let _ = writeln!(o, "persistent_keepalive_interval={}", p.persistent_keepalive);
+        if status {
+            let _ = writeln!(o, "post_quantum={}", p.post_quantum);
+        }
         for a in &p.allowed_ips {
             let _ = writeln!(o, "allowed_ip={a}");
         }
@@ -181,12 +197,14 @@ pub fn read_get(text: &str) -> Result<Shown, String> {
                 received: 0,
                 sent: 0,
                 persistent_keepalive: 0,
+                post_quantum: false,
             }),
             ("private_key", None) => s.private_key = Some(SecretKey::from_bytes(from_hex(value).map_err(|_| bad())?)),
             ("listen_port", None) => s.listen_port = int()? as u16,
             ("fwmark", None) => s.fwmark = int()? as u32,
             ("preshared_key", Some(p)) => p.preshared_key = from_hex(value).map_err(|_| bad())?,
             ("endpoint", Some(p)) => p.endpoint = Some(value.parse().map_err(|_| bad())?),
+            ("post_quantum", Some(p)) => p.post_quantum = value == "true",
             ("last_handshake_time_sec", Some(p)) => p.last_handshake = Some(Duration::from_secs(int()?)).filter(|d| !d.is_zero()),
             ("last_handshake_time_nsec", Some(p)) => {
                 let nanos = int()?;
@@ -282,7 +300,7 @@ remove=true
     fn set(text: &str) -> Result<Update, Refused> {
         read(text).map(|r| match r {
             Request::Set(u) => u,
-            Request::Get => panic!("a set"),
+            Request::Get | Request::Status => panic!("a set"),
         })
     }
 
@@ -318,6 +336,7 @@ remove=true
                 received: 1,
                 sent: 2,
                 persistent_keepalive: 25,
+                post_quantum: false,
             }],
         };
         let text = write_get(&shown);
