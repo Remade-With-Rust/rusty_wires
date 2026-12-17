@@ -71,6 +71,58 @@ fn batch(state: &[u32; 16], counter: u32) -> [uint8x16_t; BATCH / 16] {
     core::array::from_fn(|i| rows[i % 4][i / 4])
 }
 
+/// [`batch`], and the block after it in the integer registers.
+///
+/// A small Arm core takes one vector instruction a cycle and can take an integer one beside it, so the
+/// fifth block costs little time though it costs instructions. The two are written step by step in one
+/// loop body for the compiler to lay side by side: a build for such a core says so with
+/// `-C target-cpu=cortex-a53`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn batch_and_one(state: &[u32; 16], counter: u32) -> ([uint8x16_t; BATCH / 16], [u32; 16]) {
+    let rotate8 = load(&[3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14]);
+    let first = |i: usize| if i == 12 { vaddq_u32(vdupq_n_u32(counter), words(&[0, 1, 2, 3])) } else { vdupq_n_u32(state[i]) };
+    let [mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3, mut c0, mut c1, mut c2, mut c3, mut d0, mut d1, mut d2, mut d3]: [uint32x4_t; 16] = core::array::from_fn(first);
+    let mut own = *state;
+    own[12] = counter.wrapping_add(BLOCKS as u32);
+    let [mut e0, mut e1, mut e2, mut e3, mut f0, mut f1, mut f2, mut f3, mut g0, mut g1, mut g2, mut g3, mut h0, mut h1, mut h2, mut h3] = own;
+
+    macro_rules! quarters {
+        ($(($a:ident, $b:ident, $c:ident, $d:ident | $e:ident, $f:ident, $g:ident, $h:ident)),*) => {
+            $($a = vaddq_u32($a, $b); $e = $e.wrapping_add($f);)*
+            $($d = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32($d, $a)))); $h = ($h ^ $e).rotate_left(16);)*
+            $($c = vaddq_u32($c, $d); $g = $g.wrapping_add($h);)*
+            $($b = { let t = veorq_u32($b, $c); vsriq_n_u32::<20>(vshlq_n_u32::<12>(t), t) }; $f = ($f ^ $g).rotate_left(12);)*
+            $($a = vaddq_u32($a, $b); $e = $e.wrapping_add($f);)*
+            $($d = vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(veorq_u32($d, $a)), rotate8)); $h = ($h ^ $e).rotate_left(8);)*
+            $($c = vaddq_u32($c, $d); $g = $g.wrapping_add($h);)*
+            $($b = { let t = veorq_u32($b, $c); vsriq_n_u32::<25>(vshlq_n_u32::<7>(t), t) }; $f = ($f ^ $g).rotate_left(7);)*
+        };
+    }
+    for _ in 0..10 {
+        quarters!((a0, b0, c0, d0 | e0, f0, g0, h0), (a1, b1, c1, d1 | e1, f1, g1, h1), (a2, b2, c2, d2 | e2, f2, g2, h2), (a3, b3, c3, d3 | e3, f3, g3, h3));
+        quarters!((a0, b1, c2, d3 | e0, f1, g2, h3), (a1, b2, c3, d0 | e1, f2, g3, h0), (a2, b3, c0, d1 | e2, f3, g0, h1), (a3, b0, c1, d2 | e3, f0, g1, h2));
+    }
+
+    let turn = |row: usize, x: [uint32x4_t; 4]| {
+        let x: [uint32x4_t; 4] = core::array::from_fn(|i| vaddq_u32(x[i], first(4 * row + i)));
+        let pair = |a, b| (vreinterpretq_u64_u32(vtrn1q_u32(a, b)), vreinterpretq_u64_u32(vtrn2q_u32(a, b)));
+        let ((p, q), (r, s)) = (pair(x[0], x[1]), pair(x[2], x[3]));
+        [vtrn1q_u64(p, r), vtrn1q_u64(q, s), vtrn2q_u64(p, r), vtrn2q_u64(q, s)].map(|v| vreinterpretq_u8_u32(vreinterpretq_u32_u64(v)))
+    };
+    let rows = [turn(0, [a0, a1, a2, a3]), turn(1, [b0, b1, b2, b3]), turn(2, [c0, c1, c2, c3]), turn(3, [d0, d1, d2, d3])];
+    let last = [e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3];
+    (core::array::from_fn(|i| rows[i % 4][i / 4]), core::array::from_fn(|i| last[i].wrapping_add(own[i])))
+}
+
+/// A block from the integer side, as the vector side has its blocks.
+#[inline]
+#[target_feature(enable = "neon")]
+fn as_vectors(block: &[u32; 16]) -> [uint8x16_t; BLOCK / 16] {
+    let (rows, _) = block.as_chunks::<4>();
+    core::array::from_fn(|i| vreinterpretq_u8_u32(words(&rows[i])))
+}
+
 #[target_feature(enable = "neon")]
 fn xor(data: &mut [u8], stream: &[uint8x16_t]) {
     let (parts, last) = data.as_chunks_mut::<16>();
@@ -254,10 +306,21 @@ impl<'a> Stream<'a> {
     /// Encrypt or decrypt `data` with the blocks after the first.
     #[target_feature(enable = "neon")]
     fn apply(self, data: &mut [u8]) {
-        let (head, rest) = data.split_at_mut(data.len().min(BATCH - BLOCK));
+        let (head, mut rest) = data.split_at_mut(data.len().min(BATCH - BLOCK));
         xor(head, &self.first[BLOCK / 16..]);
-        for (i, part) in rest.chunks_mut(BATCH).enumerate() {
-            xor(part, &batch(self.state, ((i + 1) * BLOCKS) as u32));
+        let mut counter = BLOCKS as u32;
+        // five blocks at a time where all five are needed, and four where they do
+        while rest.len() > BATCH {
+            let (part, more) = rest.split_at_mut(rest.len().min(BATCH + BLOCK));
+            let (four, one) = batch_and_one(self.state, counter);
+            let (front, back) = part.split_at_mut(BATCH);
+            xor(front, &four);
+            xor(back, &as_vectors(&one));
+            counter += BLOCKS as u32 + 1;
+            rest = more;
+        }
+        if !rest.is_empty() {
+            xor(rest, &batch(self.state, counter));
         }
     }
 }
