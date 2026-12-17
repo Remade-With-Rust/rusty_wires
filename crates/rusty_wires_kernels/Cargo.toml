@@ -13,6 +13,9 @@ zeroize = { version = "1.9.2", default-features = false, features = ["derive"] }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 cpufeatures = "0.3.2"
 
+[dev-dependencies]
+curve25519-dalek = { version = "5.1.0", default-features = false }
+
 # The workspace forbids unsafe code; vector instructions need a little, and it is all here.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

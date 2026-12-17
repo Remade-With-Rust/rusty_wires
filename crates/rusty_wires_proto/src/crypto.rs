@@ -35,12 +35,20 @@ impl SecretKey {
     }
     /// The shared secret with `other`; an all-zero one is refused.
     pub(crate) fn agree(&self, other: &PublicKey) -> Result<Zeroizing<[u8; 32]>, Error> {
-        let s = x25519_dalek::StaticSecret::from(self.0).diffie_hellman(&x25519_dalek::PublicKey::from(other.0));
-        if !s.was_contributory() {
-            return Err(Error::WeakKey);
-        }
-        Ok(Zeroizing::new(s.to_bytes()))
+        contributory(rusty_wires_kernels::x25519(&self.0, &other.0))
     }
+}
+
+/// Two of [`SecretKey::agree`], which share some of their work.
+pub(crate) fn agree_two(a: (&SecretKey, &PublicKey), b: (&SecretKey, &PublicKey)) -> Result<[Zeroizing<[u8; 32]>; 2], Error> {
+    let [x, y] = rusty_wires_kernels::x25519_two((&a.0.0, &a.1.0), (&b.0.0, &b.1.0));
+    Ok([contributory(x)?, contributory(y)?])
+}
+
+/// A shared secret, unless it is the all-zero one, which anybody could have made.
+fn contributory(s: [u8; 32]) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let s = Zeroizing::new(s);
+    if bool::from(s.ct_eq(&[0; 32])) { Err(Error::WeakKey) } else { Ok(s) }
 }
 
 impl core::fmt::Debug for SecretKey {

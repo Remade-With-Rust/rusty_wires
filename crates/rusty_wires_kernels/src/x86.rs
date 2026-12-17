@@ -476,3 +476,13 @@ fn absorb(mac: &mut Poly1305, fours: &[[u8; 64]]) {
     });
     mac.set(l);
 }
+
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) fn x25519(key: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+    crate::x25519::x25519(key, u)
+}
+
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) fn x25519_two(a: (&[u8; 32], &[u8; 32]), b: (&[u8; 32], &[u8; 32])) -> [[u8; 32]; 2] {
+    crate::x25519::x25519_two(a, b)
+}

@@ -5,7 +5,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::aead::{open, seal};
 use crate::identity::{Identity, Known, Name};
-use crate::crypto::{PublicKey, SecretKey, TAG, hash, kdf, mac, same, xopen, xseal};
+use crate::crypto::{PublicKey, SecretKey, TAG, agree_two, hash, kdf, mac, same, xopen, xseal};
 use crate::message::{index, put, take};
 use crate::{COOKIE_REPLY_LEN, Error, INITIATION_LEN, Keys, Kind, Psk, RESPONSE_LEN, kind};
 
@@ -145,8 +145,9 @@ impl Initiator {
         let mut t = self.state.clone();
         let e = PublicKey(take(response, 12));
         t.ephemeral(&e);
-        t.mix(&self.ephemeral.agree(&e)?[..]);
-        t.mix(&self.identity.secret.agree(&e)?[..]);
+        let [first, second] = agree_two((&self.ephemeral, &e), (&self.identity.secret, &e))?;
+        t.mix(&first[..]);
+        t.mix(&second[..]);
         let key = t.psk(&self.psk);
         t.open_field::<0>(&key, response, 44)?;
         let [send, recv] = t.split();
@@ -194,8 +195,9 @@ impl Received {
         put(out, 8, &self.theirs.to_le_bytes());
         put(out, 12, &e.0);
         self.state.ephemeral(&e);
-        self.state.mix(&ephemeral.agree(&self.ephemeral)?[..]);
-        self.state.mix(&ephemeral.agree(&self.peer)?[..]);
+        let [first, second] = agree_two((&ephemeral, &self.ephemeral), (&ephemeral, &self.peer))?;
+        self.state.mix(&first[..]);
+        self.state.mix(&second[..]);
         let key = self.state.psk(psk);
         self.state.seal_field(&key, out, 44, &[]);
         let [recv, send] = self.state.split();

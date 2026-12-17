@@ -13,6 +13,7 @@ extern crate std;
 
 mod chacha;
 mod poly1305;
+mod x25519;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -66,6 +67,29 @@ impl Key {
     }
 }
 
+/// X25519 (RFC 7748): `key` times the point `u`. All zeros for a point of small order, which the
+/// caller must refuse.
+#[must_use]
+pub fn x25519(key: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
+    #[cfg(target_arch = "x86_64")]
+    if x86::there() {
+        // SAFETY: AVX2 and BMI2 are there, which is all this asks.
+        return unsafe { x86::x25519(key, u) };
+    }
+    x25519::x25519(key, u)
+}
+
+/// Two of [`x25519`], for less than twice one.
+#[must_use]
+pub fn x25519_two(a: (&[u8; 32], &[u8; 32]), b: (&[u8; 32], &[u8; 32])) -> [[u8; 32]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    if x86::there() {
+        // SAFETY: AVX2 and BMI2 are there, which is all this asks.
+        return unsafe { x86::x25519_two(a, b) };
+    }
+    x25519::x25519_two(a, b)
+}
+
 /// Equal, in time that does not depend on where they differ.
 pub(crate) fn same(a: &[u8; TAG], b: &[u8; TAG]) -> bool {
     let differ = u128::from_ne_bytes(*a) ^ u128::from_ne_bytes(*b);
@@ -114,6 +138,83 @@ mod tests {
             wrong[len % 16] ^= 0x80;
             assert!(!key.open(counter, &aad, &mut b, &wrong) && a == b, "left alone at {len}");
             assert!(key.open(counter, &aad, &mut b, &tag) && b == plain, "opened at {len}");
+        }
+    }
+
+    fn hex(s: &str) -> [u8; 32] {
+        core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+    }
+
+    /// RFC 7748, section 5.2, with its thousand rounds.
+    #[test]
+    fn x25519_is_the_rfcs() {
+        let (k, u) = (hex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"), hex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"));
+        assert_eq!(x25519(&k, &u), hex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"));
+        let mut nine = [0; 32];
+        nine[0] = 9;
+        let (mut k, mut u) = (nine, nine);
+        for i in 0..1_000 {
+            (k, u) = (x25519(&k, &u), k);
+            if i == 0 {
+                assert_eq!(k, hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079"));
+            }
+        }
+        assert_eq!(k, hex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"));
+    }
+
+    /// Against curve25519-dalek: random inputs, and the ones chosen to break such code, which are the
+    /// numbers around 0, the prime, its double and 2^256, and the points of small order.
+    #[test]
+    fn x25519_is_daleks() {
+        let mut points: Vec<[u8; 32]> = std::vec![
+            hex("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            hex("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+        ];
+        for near in [[0u8; 32], hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"), hex("daffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), [0xff; 32]] {
+            for by in -24i32..=24 {
+                // by, added with its carry
+                let mut p = near;
+                let mut carry = by;
+                for b in &mut p {
+                    let s = i32::from(*b) + carry;
+                    *b = s as u8;
+                    carry = s >> 8;
+                }
+                points.push(p);
+            }
+        }
+        let mut x = 7u64;
+        let mut random = || {
+            core::array::from_fn::<u8, 32, _>(|_| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (x >> 56) as u8
+            })
+        };
+        for i in 0..4_000 {
+            let mut p = random();
+            // words of all ones and all zeros, where carries run furthest
+            if i % 2 == 0 {
+                for (n, w) in p.chunks_exact_mut(8).enumerate() {
+                    if i >> (n + 1) & 1 == 1 {
+                        w.fill(if i >> 5 & 1 == 1 { 0xff } else { 0 });
+                    }
+                }
+            }
+            points.push(p);
+        }
+        let dalek = |k: &[u8; 32], u: &[u8; 32]| curve25519_dalek::MontgomeryPoint(*u).mul_clamped(*k).0;
+        let mut last = (random(), points[0]);
+        for (i, u) in points.iter().enumerate() {
+            let k = match i % 16 {
+                0 => [0; 32],
+                1 => [0xff; 32],
+                _ => random(),
+            };
+            let expected = dalek(&k, u);
+            assert_eq!(x25519(&k, u), expected, "{k:x?} {u:x?}");
+            assert_eq!(x25519::x25519(&k, u), expected, "portable {k:x?} {u:x?}");
+            assert_eq!(x25519_two((&last.0, &last.1), (&k, u)), [dalek(&last.0, &last.1), expected]);
+            last = (k, *u);
         }
     }
 
