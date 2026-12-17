@@ -65,8 +65,12 @@ pub(crate) struct Sent {
 }
 
 /// When each thing is due, if it is.
-#[derive(Debug, Default)]
+///
+/// Whoever sets one says so with [`Timers::set`] or takes `soonest` into account: it is never later than
+/// the first of them. It may be earlier, once a timer was stopped or put off.
+#[derive(Debug)]
 pub(crate) struct Timers {
+    pub soonest: u64,
     /// The handshake was not answered: send another.
     pub retransmit: Option<u64>,
     /// Something was received and nothing said since.
@@ -79,7 +83,18 @@ pub(crate) struct Timers {
     pub forget: Option<u64>,
 }
 
+impl Default for Timers {
+    fn default() -> Self {
+        Self { soonest: u64::MAX, retransmit: None, keepalive: None, silence: None, persistent: None, forget: None }
+    }
+}
+
 impl Timers {
+    /// A timer's new value, noted.
+    pub fn at(&mut self, due: u64) -> Option<u64> {
+        self.soonest = self.soonest.min(due);
+        Some(due)
+    }
     pub fn next(&self) -> Option<u64> {
         [self.retransmit, self.keepalive, self.silence, self.persistent, self.forget].into_iter().flatten().min()
     }
@@ -179,7 +194,7 @@ impl Peer {
 
     fn passed(&mut self, now: u64) {
         if self.persistent_keepalive > 0 {
-            self.timers.persistent = Some(now + u64::from(self.persistent_keepalive) * 1_000);
+            self.timers.persistent = self.timers.at(now + u64::from(self.persistent_keepalive) * 1_000);
         }
     }
 
@@ -201,7 +216,8 @@ impl Peer {
         let mut free: Vec<u32> = self.handshake.take().map(|h| h.state.index()).into_iter().collect();
         free.extend([self.current.take(), self.previous.take(), self.next.take()].into_iter().flatten().map(|l| l.session.index()));
         self.waiting.clear();
-        self.timers = Timers { persistent: self.timers.persistent, ..Timers::default() };
+        let persistent = self.timers.persistent;
+        self.timers = Timers { persistent, soonest: persistent.unwrap_or(u64::MAX), ..Timers::default() };
         self.initiated_at = None;
         self.another_keepalive = false;
         self.last_minute = false;

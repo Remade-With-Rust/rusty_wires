@@ -113,6 +113,8 @@ pub struct Device<R> {
     load: Load,
     buffer: Vec<u8>,
     jitter: Jitter,
+    /// No peer has anything due before this.
+    soonest: u64,
 }
 
 impl<R: Random> Device<R> {
@@ -131,6 +133,7 @@ impl<R: Random> Device<R> {
             load: Load::default(),
             buffer: vec![0; HEADROOM + MAX_PACKET + TAILROOM],
             jitter: Jitter { drawn: [0; 64], used: 64 },
+            soonest: u64::MAX,
         }
     }
 
@@ -309,14 +312,24 @@ impl<R: Random> Device<R> {
         }
     }
 
-    /// When [`Self::tick`] is next needed, on the steady clock.
+    /// When [`Self::tick`] is next needed, on the steady clock. It may turn out to have nothing to do.
     pub fn next_tick(&self) -> Option<Duration> {
-        self.peers.iter().flatten().filter_map(|p| p.timers.next()).min().map(Duration::from_millis)
+        (self.soonest != u64::MAX).then(|| Duration::from_millis(self.soonest))
+    }
+
+    /// After anything that may have set one of this peer's timers.
+    fn note_timers(&mut self, id: PeerId) {
+        if let Some(Some(p)) = self.peers.get(id) {
+            self.soonest = self.soonest.min(p.timers.soonest);
+        }
     }
 
     /// Do what has come due.
     pub fn tick(&mut self, now: Now, sink: &mut impl Sink) {
         let t = ms(now);
+        if t < self.soonest {
+            return;
+        }
         for id in 0..self.peers.len() {
             let Some(p) = self.peers[id].as_mut() else { continue };
             if p.timers.next().is_none_or(|due| due > t) {
@@ -327,7 +340,9 @@ impl<R: Random> Device<R> {
                     // nobody answers: stop trying until there is something new to send
                     p.timers.keepalive = None;
                     p.waiting.clear();
-                    p.timers.forget.get_or_insert(t + peer::FORGET_AFTER);
+                    if p.timers.forget.is_none() {
+                        p.timers.forget = p.timers.at(t + peer::FORGET_AFTER);
+                    }
                 } else {
                     p.attempts += 1;
                     self.initiate(id, now, sink);
@@ -336,7 +351,7 @@ impl<R: Random> Device<R> {
             let Some(p) = self.peers[id].as_mut() else { continue };
             if peer::fire(&mut p.timers.keepalive, t) {
                 if core::mem::take(&mut p.another_keepalive) {
-                    p.timers.keepalive = Some(t + peer::KEEPALIVE);
+                    p.timers.keepalive = p.timers.at(t + peer::KEEPALIVE);
                 }
                 let again = p.timers.keepalive;
                 self.keepalive(id, now, sink);
@@ -352,7 +367,7 @@ impl<R: Random> Device<R> {
             }
             let Some(p) = self.peers[id].as_mut() else { continue };
             if peer::fire(&mut p.timers.persistent, t) {
-                p.timers.persistent = Some(t + u64::from(p.persistent_keepalive) * 1_000);
+                p.timers.persistent = p.timers.at(t + u64::from(p.persistent_keepalive) * 1_000);
                 self.keepalive(id, now, sink);
             }
             let Some(p) = self.peers[id].as_mut() else { continue };
@@ -361,6 +376,12 @@ impl<R: Random> Device<R> {
                     self.by_index.remove(&i);
                 }
             }
+        }
+        // exact again, now that all of them were looked at
+        self.soonest = u64::MAX;
+        for p in self.peers.iter_mut().flatten() {
+            p.timers.soonest = p.timers.next().unwrap_or(u64::MAX);
+            self.soonest = self.soonest.min(p.timers.soonest);
         }
     }
 
@@ -404,7 +425,8 @@ impl<R: Random> Device<R> {
         p.handshake = Some(Sent { state, mac1 });
         p.sent_something(t);
         p.sent += m.len() as u64;
-        p.timers.retransmit = Some(t + peer::REKEY_TIMEOUT + jitter);
+        p.timers.retransmit = p.timers.at(t + peer::REKEY_TIMEOUT + jitter);
+        self.note_timers(id);
         sink.network(to, &m);
     }
 
@@ -417,8 +439,9 @@ impl<R: Random> Device<R> {
         p.sent += n as u64;
         p.sent_something(t);
         if len > 0 && p.timers.silence.is_none() {
-            p.timers.silence = Some(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + self.jitter.next(&mut self.random));
+            p.timers.silence = p.timers.at(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + self.jitter.next(&mut self.random));
         }
+        self.soonest = self.soonest.min(p.timers.soonest);
         sink.network(to, &room[..n]);
     }
 
@@ -520,9 +543,10 @@ impl<R: Random> Device<R> {
             return;
         };
         p.next = Some(Live::new(keys, t, false));
-        p.timers.forget = Some(t + peer::FORGET_AFTER);
+        p.timers.forget = p.timers.at(t + peer::FORGET_AFTER);
         p.sent_something(t);
         p.sent += reply.len() as u64;
+        self.note_timers(id);
         sink.network(from, &reply);
     }
 
@@ -544,11 +568,12 @@ impl<R: Random> Device<R> {
             [core::mem::replace(&mut p.previous, p.current.take()), None]
         };
         p.current = Some(Live::new(keys, t, true));
-        p.timers.forget = Some(t + peer::FORGET_AFTER);
+        p.timers.forget = p.timers.at(t + peer::FORGET_AFTER);
         p.handshake_done(now);
         for l in dropped.into_iter().flatten() {
             self.by_index.remove(&l.session.index());
         }
+        self.note_timers(id);
         // the other side may send only once it has heard us under the new keys
         self.keepalive(id, now, sink);
     }
@@ -595,11 +620,12 @@ impl<R: Random> Device<R> {
         let data = !packet.is_empty();
         if data {
             if p.timers.keepalive.is_none() {
-                p.timers.keepalive = Some(t + peer::KEEPALIVE);
+                p.timers.keepalive = p.timers.at(t + peer::KEEPALIVE);
             } else {
                 p.another_keepalive = true;
             }
         }
+        self.soonest = self.soonest.min(p.timers.soonest);
         let last_call = !p.last_minute && p.current.as_ref().is_some_and(|l| l.about_to_end(t));
         if last_call {
             p.last_minute = true;
