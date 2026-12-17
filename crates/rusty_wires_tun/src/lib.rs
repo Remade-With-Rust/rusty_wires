@@ -15,4 +15,4 @@ mod linux;
 mod sys;
 
 #[cfg(target_os = "linux")]
-pub use linux::{Batch, Received, Sockets, Tun, interface_exists, wait};
+pub use linux::{LONGEST, MOST, Received, Sockets, Tun, interface_exists, wait};

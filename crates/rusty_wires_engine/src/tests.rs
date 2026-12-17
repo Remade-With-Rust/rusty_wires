@@ -59,6 +59,23 @@ struct World {
     log: Vec<(u64, usize, Kind)>,
 }
 
+fn seal_apart(d: &mut Device<Dice>, p: &[u8], now: Now, out: &mut Out) {
+    if let Some((to, s)) = d.prepare_from_tunnel(p, now, out) {
+        let mut room = vec![0; HEADROOM + p.len() + TAILROOM];
+        room[HEADROOM..HEADROOM + p.len()].copy_from_slice(p);
+        let n = s.seal_in_place(&mut room).unwrap();
+        out.network(to, &room[..n]);
+    }
+}
+
+fn open_apart(d: &mut Device<Dice>, m: &mut [u8], from: SocketAddr, now: Now, out: &mut Out) {
+    let Some(o) = d.prepare_from_network(m, from, now, out) else { return };
+    let Ok(o) = o.open(m) else { return };
+    if let Some(n) = d.accept(&o, m, from, now, out) {
+        out.tunnel(&m[HEADROOM..HEADROOM + n]);
+    }
+}
+
 fn key(i: u8) -> SecretKey {
     SecretKey::from_bytes([i + 1; 32])
 }
@@ -80,6 +97,11 @@ impl World {
             w.nodes.push(Node { dev, at, got: vec![] });
         }
         w
+    }
+
+    /// Every other packet goes the way it does when cores share the work. Nothing may tell them apart.
+    fn apart(&self) -> bool {
+        self.order.is_multiple_of(2)
     }
 
     fn clock(&self) -> Now {
@@ -110,7 +132,8 @@ impl World {
     /// Send a packet numbered `n` from node `i` to the other.
     fn send(&mut self, i: usize, n: u32) {
         let p = packet(i as u8 + 1, 2 - i as u8, n);
-        self.on(i, |d, now, out| d.from_tunnel(&p, now, out));
+        let apart = self.apart();
+        self.on(i, |d, now, out| if apart { seal_apart(d, &p, now, out) } else { d.from_tunnel(&p, now, out) });
     }
 
     /// Let time pass until `until`, delivering and ticking in order.
@@ -123,7 +146,8 @@ impl World {
             if arrival.is_some_and(|a| a <= self.now) {
                 let (_, (to, from, mut d)) = self.air.pop_first().unwrap();
                 if let Some(i) = self.nodes.iter().position(|n| n.at == to) {
-                    self.on(i, |dev, now, out| dev.from_network(&mut d, from, now, out));
+                    let apart = self.apart();
+                    self.on(i, |dev, now, out| if apart { open_apart(dev, &mut d, from, now, out) } else { dev.from_network(&mut d, from, now, out) });
                 }
             } else {
                 for i in 0..self.nodes.len() {
@@ -427,4 +451,39 @@ fn a_day_over_a_bad_network_loses_only_what_the_network_lost() {
     for n in &w.nodes {
         assert!(n.dev.by_index.len() <= 4, "nothing piles up: {}", n.dev.by_index.len());
     }
+}
+
+/// Two cores may hold the same datagram at once, and the peer may go while they work.
+#[test]
+fn what_is_opened_apart_is_taken_once_and_only_from_a_peer_that_is_still_there() {
+    let mut w = World::pair();
+    w.send(0, 1);
+    w.run(2_000);
+    assert_eq!(w.nodes[1].got.len(), 1);
+    let (from, now) = (w.nodes[0].at, w.clock());
+    let mut sent = Out::default();
+    for n in [2, 3] {
+        seal_apart(&mut w.nodes[0].dev, &packet(1, 2, n), now, &mut sent);
+    }
+    let dev = &mut w.nodes[1].dev;
+    let mut out = Out::default();
+    let m = &sent.network[0].1;
+    let copies: Vec<_> = (0..2)
+        .map(|_| {
+            let mut m = m.clone();
+            let o = dev.prepare_from_network(&mut m, from, now, &mut out).expect("not seen yet");
+            (o.open(&mut m).expect("authentic"), m)
+        })
+        .collect();
+    let taken: Vec<_> = copies.iter().map(|(o, m)| dev.accept(o, m, from, now, &mut out)).collect();
+    assert_eq!(taken, [Some(26), None]);
+
+    let mut m = sent.network[1].1.clone();
+    let o = dev.prepare_from_network(&mut m, from, now, &mut out).unwrap().open(&mut m).unwrap();
+    dev.apply(&Update { replace_peers: true, ..Default::default() }, now, &mut out);
+    assert_eq!(dev.accept(&o, &m, from, now, &mut out), None);
+
+    let mut m = sent.network[1].1.clone();
+    m[20] ^= 1;
+    assert!(w.nodes[1].dev.prepare_from_network(&mut m, from, now, &mut out).is_none(), "its session is gone");
 }

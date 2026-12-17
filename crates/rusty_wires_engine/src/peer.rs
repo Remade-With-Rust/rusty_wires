@@ -165,6 +165,11 @@ impl Peer {
         Psk::new(self.preshared_key)
     }
 
+    /// The session this side calls `index`.
+    pub fn session(&mut self, index: u32) -> Option<&mut Live> {
+        [&mut self.current, &mut self.next, &mut self.previous].into_iter().flatten().find(|l| l.session.index() == index)
+    }
+
     /// Whether there is a session to send under, and somewhere to send.
     pub fn can_send(&self, now: u64) -> bool {
         self.endpoint.is_some() && self.current.as_ref().is_some_and(|l| l.usable(now) && l.session.sent() < REJECT_AFTER_MESSAGES)

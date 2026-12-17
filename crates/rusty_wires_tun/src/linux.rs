@@ -1,11 +1,11 @@
 //! The interface and the sockets.
 
 use std::fs::{File, OpenOptions};
-use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::sys;
@@ -73,8 +73,9 @@ pub struct Sockets {
     /// Missing where the host has no IPv6.
     v6: Option<UdpSocket>,
     port: u16,
+    mark: AtomicU32,
     /// Whether the kernel cuts a run of datagrams for us. Found out by trying.
-    cuts: Cell<bool>,
+    cuts: AtomicBool,
 }
 
 /// What one call received.
@@ -88,44 +89,10 @@ pub struct Received {
     pub from: SocketAddr,
 }
 
-/// Datagrams of one length to one address, sent in one call. The last may be shorter.
-#[derive(Debug, Default)]
-pub struct Batch {
-    to: Option<SocketAddr>,
-    each: usize,
-    datagrams: Vec<u8>,
-    count: usize,
-}
-
-/// The most datagrams the kernel cuts one send into, and the most bytes one send holds.
-const MOST: usize = 64;
-const LONGEST: usize = 65_507;
-
-impl Batch {
-    /// Add a datagram, sending what is there first if it does not belong with it.
-    pub fn push(&mut self, sockets: &Sockets, to: SocketAddr, datagram: &[u8]) {
-        let fits = self.to == Some(to) && self.count < MOST && datagram.len() <= self.each && self.datagrams.len() + datagram.len() <= LONGEST;
-        if !fits {
-            self.send(sockets);
-            (self.to, self.each) = (Some(to), datagram.len());
-        }
-        self.datagrams.extend_from_slice(datagram);
-        self.count += 1;
-        if datagram.len() < self.each {
-            // a short one ends the run
-            self.send(sockets);
-        }
-    }
-
-    /// Send what is there. What the network will not take is lost, like any other datagram.
-    pub fn send(&mut self, sockets: &Sockets) {
-        if let Some(to) = self.to.take() {
-            let _ = sockets.send(to, &self.datagrams, self.each);
-        }
-        self.datagrams.clear();
-        self.count = 0;
-    }
-}
+/// The most datagrams [`Sockets::send`] takes, and the most bytes they may be together.
+pub const MOST: usize = 64;
+/// See [`MOST`].
+pub const LONGEST: usize = 65_507;
 
 /// How much each socket may hold for us, when we are slow or the other side is fast.
 const SOCKET_BUFFER: i32 = 4 << 20;
@@ -146,7 +113,7 @@ impl Sockets {
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries > 0 => continue,
                 Err(e) => return Err(e),
             };
-            let s = Self { v4, v6, port, cuts: Cell::new(true) };
+            let s = Self { v4, v6, port, mark: AtomicU32::new(0), cuts: AtomicBool::new(true) };
             for socket in s.each() {
                 socket.set_nonblocking(true)?;
                 sys::enlarge_buffers(socket, SOCKET_BUFFER);
@@ -168,19 +135,27 @@ impl Sockets {
 
     /// Change the mark on what is sent.
     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
-        self.each().try_for_each(|s| sys::set_mark(s, mark))
+        self.each().try_for_each(|s| sys::set_mark(s, mark))?;
+        self.mark.store(mark, Relaxed);
+        Ok(())
     }
 
-    /// Send datagrams of `each` bytes that stand end to end; the last may be shorter.
-    fn send(&self, to: SocketAddr, datagrams: &[u8], each: usize) -> io::Result<()> {
+    /// The mark on what is sent.
+    pub fn mark(&self) -> u32 {
+        self.mark.load(Relaxed)
+    }
+
+    /// Send datagrams of `each` bytes that stand end to end; the last may be shorter. At most [`MOST`]
+    /// of them, and [`LONGEST`] bytes.
+    pub fn send(&self, to: SocketAddr, datagrams: &[u8], each: usize) -> io::Result<()> {
         let socket = match to {
             SocketAddr::V4(_) => &self.v4,
             SocketAddr::V6(_) => self.v6.as_ref().ok_or(io::ErrorKind::Unsupported)?,
         };
-        if datagrams.len() > each && self.cuts.get() {
+        if datagrams.len() > each && self.cuts.load(Relaxed) {
             match sys::send_run(socket, to, datagrams, each) {
                 // an old kernel, or a network card that cannot: one at a time then, from now on
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT)) => self.cuts.set(false),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT)) => self.cuts.store(false, Relaxed),
                 done => return done,
             }
         }

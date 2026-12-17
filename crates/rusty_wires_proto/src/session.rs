@@ -77,26 +77,54 @@ impl Session {
     /// [`Self::seal`] for a packet that is in `out` already: `packet` bytes of it, after room for the
     /// [`HEADER`]. Nothing is copied.
     pub fn seal_in_place(&mut self, out: &mut [u8], packet: usize, mtu: usize) -> Result<usize, Error> {
+        if out.len() < datagram_len(packet, mtu) {
+            return Err(Error::ShortBuffer);
+        }
+        let counter = self.next_counter()?;
+        write(&self.send, self.theirs, counter, packet, mtu, out)
+    }
+
+    /// Set aside a counter for a packet of `packet` bytes, to be sealed elsewhere: on another core,
+    /// while this session goes on.
+    pub fn prepare_seal(&mut self, packet: usize, mtu: usize) -> Result<Sealing, Error> {
+        let counter = self.next_counter()?;
+        Ok(Sealing { key: self.send.clone(), theirs: self.theirs, counter, packet, mtu })
+    }
+
+    fn next_counter(&mut self) -> Result<u64, Error> {
         if self.sent >= REJECT_AFTER_MESSAGES {
             return Err(Error::Exhausted);
         }
-        let padded = packet + padding(packet, mtu);
-        let len = padded + TRANSPORT_OVERHEAD;
-        let out = out.get_mut(..len).ok_or(Error::ShortBuffer)?;
-        let counter = self.sent;
-        put(out, 0, &4u32.to_le_bytes());
-        put(out, 4, &self.theirs.to_le_bytes());
-        put(out, 8, &counter.to_le_bytes());
-        let (body, tag) = out[HEADER..].split_at_mut(padded);
-        body[packet..].fill(0);
-        tag.copy_from_slice(&self.send.seal(counter, &[], body));
         self.sent += 1;
-        Ok(len)
+        Ok(self.sent - 1)
     }
 
     /// Open a transport message in place; the padded packet within it. Its counter is taken only
     /// once it has authenticated.
     pub fn open<'a>(&mut self, message: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
+        let counter = self.check(message)?;
+        let body = read(&self.recv, counter, message)?;
+        self.window.mark(counter);
+        Ok(body)
+    }
+
+    /// Look at a transport message that is to be opened elsewhere. What comes of it goes to
+    /// [`Self::accept`].
+    pub fn prepare_open(&self, message: &[u8]) -> Result<Opening, Error> {
+        Ok(Opening { counter: self.check(message)?, key: self.recv.clone(), ours: self.ours })
+    }
+
+    /// Take the counter of a message that was opened elsewhere. The packet may be used only if this
+    /// says so: the same message may have been opened twice at once.
+    pub fn accept(&mut self, opened: &Opened) -> Result<(), Error> {
+        if opened.ours != self.ours {
+            return Err(Error::WrongIndex);
+        }
+        if self.window.take(opened.counter) { Ok(()) } else { Err(Error::Replayed) }
+    }
+
+    /// Whether `message` may be one of this session's that was not seen; its counter.
+    fn check(&self, message: &[u8]) -> Result<u64, Error> {
         if crate::kind(message) != Some(crate::Kind::Transport) {
             return Err(Error::Malformed);
         }
@@ -107,17 +135,87 @@ impl Session {
         if counter >= REJECT_AFTER_MESSAGES {
             return Err(Error::Exhausted);
         }
-        if !self.window.is_new(counter) {
-            return Err(Error::Replayed);
+        if self.window.is_new(counter) { Ok(counter) } else { Err(Error::Replayed) }
+    }
+}
+
+/// How long the message for a packet of `packet` bytes is, in a tunnel of `mtu`.
+pub fn datagram_len(packet: usize, mtu: usize) -> usize {
+    packet + padding(packet, mtu) + TRANSPORT_OVERHEAD
+}
+
+/// Seal the `packet` bytes of `out` after the header's room.
+fn write(key: &Key, theirs: u32, counter: u64, packet: usize, mtu: usize, out: &mut [u8]) -> Result<usize, Error> {
+    let len = datagram_len(packet, mtu);
+    let out = out.get_mut(..len).ok_or(Error::ShortBuffer)?;
+    put(out, 0, &4u32.to_le_bytes());
+    put(out, 4, &theirs.to_le_bytes());
+    put(out, 8, &counter.to_le_bytes());
+    let (body, tag) = out[HEADER..].split_at_mut(len - TRANSPORT_OVERHEAD);
+    body[packet..].fill(0);
+    tag.copy_from_slice(&key.seal(counter, &[], body));
+    Ok(len)
+}
+
+/// Open a message that was checked.
+fn read<'a>(key: &Key, counter: u64, message: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
+    let end = message.len() - TAG;
+    let tag = take(message, end);
+    let body = &mut message[HEADER..end];
+    if key.open(counter, &[], body, &tag) { Ok(body) } else { Err(Error::BadSeal) }
+}
+
+/// A packet's place in its session, with what it takes to seal it there. It can be used once.
+pub struct Sealing {
+    key: Key,
+    theirs: u32,
+    counter: u64,
+    packet: usize,
+    mtu: usize,
+}
+
+impl Sealing {
+    /// As [`Session::seal_in_place`]: the packet is in `out` already, after room for the [`HEADER`].
+    pub fn seal_in_place(self, out: &mut [u8]) -> Result<usize, Error> {
+        write(&self.key, self.theirs, self.counter, self.packet, self.mtu, out)
+    }
+}
+
+/// What it takes to open one message.
+pub struct Opening {
+    key: Key,
+    ours: u32,
+    counter: u64,
+}
+
+impl Opening {
+    /// Open the message this was made for, in place. Its packet is the padded one after the
+    /// [`HEADER`], and not to be used before [`Session::accept`].
+    pub fn open(self, message: &mut [u8]) -> Result<Opened, Error> {
+        if message.len() < TRANSPORT_OVERHEAD {
+            return Err(Error::Malformed);
         }
-        let end = message.len() - TAG;
-        let tag = take(message, end);
-        let body = &mut message[HEADER..end];
-        if !self.recv.open(counter, &[], body, &tag) {
-            return Err(Error::BadSeal);
-        }
-        self.window.mark(counter);
-        Ok(body)
+        let packet = read(&self.key, self.counter, message)?.len();
+        Ok(Opened { ours: self.ours, counter: self.counter, packet })
+    }
+}
+
+/// Proof that a message was authentic. Only [`Opening::open`] makes one.
+#[derive(Debug)]
+pub struct Opened {
+    ours: u32,
+    counter: u64,
+    packet: usize,
+}
+
+impl Opened {
+    /// The index of the session the message named.
+    pub fn index(&self) -> u32 {
+        self.ours
+    }
+    /// The padded packet's length.
+    pub fn packet(&self) -> usize {
+        self.packet
     }
 }
 

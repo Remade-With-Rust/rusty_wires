@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use rusty_wires_proto::{
-    COOKIE_REPLY_LEN, CookieSecret, HEADER, INITIATION_LEN, Identity, Initiator, Kind, MacCheck, PublicKey, RESPONSE_LEN, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
+    COOKIE_REPLY_LEN, CookieSecret, HEADER, INITIATION_LEN, Identity, Initiator, Kind, MacCheck, Opened, Opening, PublicKey, RESPONSE_LEN, Sealing, SecretKey, TRANSPORT_OVERHEAD, Timestamp, cookie_reply, kind, open_cookie_reply,
     receive_initiation, seal_macs,
 };
 
@@ -284,6 +284,24 @@ impl<R: Random> Device<R> {
         }
     }
 
+    /// [`Self::from_tunnel`], but the sealing is left to the caller, who may do it on another core while
+    /// this goes on: for `packet`, where its message goes and what seals it. None if it cannot go now;
+    /// if it can later, it was kept.
+    pub fn prepare_from_tunnel(&mut self, packet: &[u8], now: Now, sink: &mut impl Sink) -> Option<(SocketAddr, Sealing)> {
+        let id = self.routes.find(destination(packet).filter(|_| packet.len() <= MAX_PACKET)?)?;
+        let p = self.peers[id].as_mut()?;
+        if !p.waiting.is_empty() || !p.can_send(ms(now)) {
+            p.wait(packet);
+            self.flush(id, now, sink);
+            return None;
+        }
+        let (to, live) = (p.endpoint?, p.current.as_mut()?);
+        let sealing = live.session.prepare_seal(packet.len(), self.mtu).ok()?;
+        self.sent(id, packet.len(), proto::datagram_len(packet.len(), self.mtu), now);
+        self.keep_key_fresh(id, now, sink);
+        Some((to, sealing))
+    }
+
     /// Run `f` on a copy of `packet` with room to seal it.
     fn with_buffer(&mut self, packet: &[u8], f: impl FnOnce(&mut Self, &mut [u8], usize)) {
         let mut buffer = core::mem::take(&mut self.buffer);
@@ -310,6 +328,34 @@ impl<R: Random> Device<R> {
             }
             None => {}
         }
+    }
+
+    /// [`Self::from_network`], but decrypting is left to the caller, who may do it on another core while
+    /// this goes on. What opens the datagram, if it carries a packet; what comes of it goes to
+    /// [`Self::accept`]. Any other datagram has been dealt with.
+    pub fn prepare_from_network(&mut self, datagram: &mut [u8], from: SocketAddr, now: Now, sink: &mut impl Sink) -> Option<Opening> {
+        if kind(datagram) != Some(Kind::Transport) {
+            self.from_network(datagram, from, now, sink);
+            return None;
+        }
+        let (id, index) = self.session_of(datagram)?;
+        self.peers[id].as_mut()?.session(index).filter(|l| l.usable(ms(now)))?.session.prepare_open(datagram).ok()
+    }
+
+    /// Take a datagram that was opened. The length of the packet to hand to this host, which stands after
+    /// the datagram's [`HEADROOM`]; none if there is none, or it may not be used.
+    pub fn accept(&mut self, opened: &Opened, datagram: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) -> Option<usize> {
+        let index = opened.index();
+        let id = *self.by_index.get(&index)?;
+        // its keys may have run out, or been replaced, since it was prepared
+        self.peers[id].as_mut()?.session(index).filter(|l| l.usable(ms(now)))?.session.accept(opened).ok()?;
+        let packet = datagram.get(HEADROOM..HEADROOM + opened.packet())?;
+        self.received(id, index, datagram.len(), packet, from, now, sink)
+    }
+
+    fn session_of(&self, datagram: &[u8]) -> Option<(PeerId, u32)> {
+        let index = u32::from_le_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
+        Some((*self.by_index.get(&index)?, index))
     }
 
     /// When [`Self::tick`] is next needed, on the steady clock. It may turn out to have nothing to do.
@@ -432,17 +478,23 @@ impl<R: Random> Device<R> {
 
     /// Seal one packet, in its place in `room`, to a peer whose session is good, and send it.
     fn send(&mut self, id: PeerId, room: &mut [u8], len: usize, now: Now, sink: &mut impl Sink) {
-        let t = ms(now);
         let Some(p) = self.peers[id].as_mut() else { return };
         let (Some(to), Some(live)) = (p.endpoint, p.current.as_mut()) else { return };
         let Ok(n) = live.session.seal_in_place(room, len, self.mtu) else { return };
+        self.sent(id, len, n, now);
+        sink.network(to, &room[..n]);
+    }
+
+    /// Note a packet of `len` bytes gone in a message of `n`.
+    fn sent(&mut self, id: PeerId, len: usize, n: usize, now: Now) {
+        let t = ms(now);
+        let Some(p) = self.peers[id].as_mut() else { return };
         p.sent += n as u64;
         p.sent_something(t);
         if len > 0 && p.timers.silence.is_none() {
             p.timers.silence = p.timers.at(t + peer::KEEPALIVE + peer::REKEY_TIMEOUT + self.jitter.next(&mut self.random));
         }
         self.soonest = self.soonest.min(p.timers.soonest);
-        sink.network(to, &room[..n]);
     }
 
     /// Send what waits for a session, or start a handshake to have one.
@@ -589,24 +641,22 @@ impl<R: Random> Device<R> {
     }
 
     fn transport(&mut self, m: &mut [u8], from: SocketAddr, now: Now, sink: &mut impl Sink) {
-        let t = ms(now);
-        let index = u32::from_le_bytes([m[4], m[5], m[6], m[7]]);
-        let Some(&id) = self.by_index.get(&index) else { return };
-        let Some(p) = self.peers[id].as_mut() else { return };
         let len = m.len();
-        let is = |l: &Option<Live>| l.as_ref().is_some_and(|l| l.session.index() == index);
-        let confirms = is(&p.next);
-        let live = if is(&p.current) {
-            p.current.as_mut()
-        } else if confirms {
-            p.next.as_mut()
-        } else if is(&p.previous) {
-            p.previous.as_mut()
-        } else {
-            None
-        };
-        let Some(live) = live.filter(|l| l.usable(t)) else { return };
+        let Some((id, index)) = self.session_of(m) else { return };
+        let Some(live) = self.peers[id].as_mut().and_then(|p| p.session(index)).filter(|l| l.usable(ms(now))) else { return };
         let Ok(packet) = live.session.open(m) else { return };
+        if let Some(n) = self.received(id, index, len, packet, from, now, sink) {
+            sink.tunnel(&packet[..n]);
+        }
+    }
+
+    /// Note an authentic packet that came in a message of `len` bytes to session `index`. How much of it
+    /// is for this host.
+    #[expect(clippy::too_many_arguments)]
+    fn received(&mut self, id: PeerId, index: u32, len: usize, packet: &[u8], from: SocketAddr, now: Now, sink: &mut impl Sink) -> Option<usize> {
+        let t = ms(now);
+        let p = self.peers[id].as_mut()?;
+        let confirms = p.next.as_ref().is_some_and(|l| l.session.index() == index);
         p.heard(t, from, len);
         if confirms {
             // the first packet under the keys we answered with: they are in use now
@@ -631,18 +681,15 @@ impl<R: Random> Device<R> {
             p.last_minute = true;
             p.attempts = 0;
         }
-        if let Some((source, n)) = source(packet).filter(|_| data) {
-            // a peer may only speak for its own addresses
-            if n <= packet.len() && self.routes.find(source) == Some(id) {
-                sink.tunnel(&packet[..n]);
-            }
-        }
+        // a peer may only speak for its own addresses
+        let ours = source(packet).filter(|(from, n)| *n <= packet.len() && self.routes.find(*from) == Some(id));
         if confirms {
             self.flush(id, now, sink);
         }
         if last_call {
             self.initiate(id, now, sink);
         }
+        ours.map(|(_, n)| n)
     }
 }
 

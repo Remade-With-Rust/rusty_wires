@@ -178,9 +178,26 @@ fn segment(p: &[u8]) -> Option<Segment> {
     right.then_some(Segment { tcp, data, len: p.len() })
 }
 
-/// Packets on their way to the host, those of one flow in a row joined into one.
-#[derive(Debug)]
+/// Packets on their way to the host: those of one flow that follow each other are joined into one, also
+/// when other flows come between. A flow's packets stay in order; flows may pass each other.
+#[derive(Debug, Default)]
 pub struct Joiner {
+    /// Frames nothing more can join, in the order to write them.
+    done: Vec<Vec<u8>>,
+    /// Frames that may still grow, the oldest first, each of another flow.
+    open: Vec<Held>,
+    /// Empty buffers to use again.
+    spare: Vec<Vec<u8>>,
+}
+
+/// The most flows joined at once. Past it the oldest is let go.
+const FLOWS: usize = 16;
+/// How many empty buffers are kept.
+const SPARE: usize = 64;
+
+/// A frame that may grow.
+#[derive(Debug)]
+struct Held {
     /// The note, and the packet so far.
     frame: Vec<u8>,
     tcp: usize,
@@ -188,47 +205,100 @@ pub struct Joiner {
     /// How much data each piece but the last has.
     size: usize,
     pieces: usize,
-    /// Nothing more may follow.
-    ended: bool,
 }
 
-impl Default for Joiner {
-    fn default() -> Self {
-        Self { frame: Vec::with_capacity(NOTE + LONGEST), tcp: 0, data: 0, size: 0, pieces: 0, ended: false }
+/// Whose order a packet belongs to.
+enum Flow {
+    /// A TCP connection; its header starts here.
+    Tcp(usize),
+    /// Surely not TCP.
+    Other,
+    /// Cannot tell: it may be part of any.
+    Any,
+}
+
+fn flow(p: &[u8]) -> Flow {
+    match p.first().map(|v| v >> 4) {
+        Some(4) if p.len() >= 20 && p[9] != 6 => Flow::Other,
+        Some(4) if p.len() >= 40 && p[0] == 0x45 && be16(p, 6) & 0x3fff == 0 => Flow::Tcp(20),
+        Some(6) if p.len() >= 40 && matches!(p[6], 17 | 58) => Flow::Other,
+        Some(6) if p.len() >= 60 && p[6] == 6 => Flow::Tcp(40),
+        _ => Flow::Any,
     }
 }
 
 impl Joiner {
-    /// Take a packet. Frames that are ready go to `write`, in the order their packets came.
-    pub fn push(&mut self, p: &[u8], write: &mut impl FnMut(&[u8])) {
+    /// Take a packet.
+    pub fn push(&mut self, p: &[u8]) {
         let s = segment(p);
-        if let Some(s) = s
-            && self.follows(p, s)
-        {
-            self.frame.extend_from_slice(&p[s.data..]);
-            self.pieces += 1;
-            let last = p[s.tcp + TCP_FLAGS] & PSH;
-            self.frame[NOTE + s.tcp + TCP_FLAGS] |= last;
-            self.ended = last != 0 || s.len - s.data < self.size;
-            return;
+        match flow(p) {
+            Flow::Tcp(t) => {
+                if let Some(i) = self.open.iter().position(|h| h.is_flow(p, t)) {
+                    if let Some(s) = s
+                        && self.open[i].follows(p, s)
+                    {
+                        if self.open[i].add(p, s) {
+                            let h = self.open.remove(i);
+                            self.done.push(h.finish());
+                        }
+                        return;
+                    }
+                    // the flow goes on, but not from where this one ended
+                    let h = self.open.remove(i);
+                    self.done.push(h.finish());
+                }
+            }
+            Flow::Other => {}
+            Flow::Any => self.close(),
         }
-        self.flush(write);
-        self.frame.extend_from_slice(&[0; NOTE]);
-        self.frame.extend_from_slice(p);
-        let Some(s) = s else {
-            // nothing can join it: do not keep it
-            self.ended = true;
-            return self.flush(write);
-        };
-        (self.tcp, self.data, self.size, self.pieces) = (s.tcp, s.data, s.len - s.data, 1);
-        self.ended = p[s.tcp + TCP_FLAGS] & PSH != 0;
+        let mut frame = self.spare.pop().unwrap_or_default();
+        frame.extend_from_slice(&[0; NOTE]);
+        frame.extend_from_slice(p);
+        match s {
+            Some(s) if p[s.tcp + TCP_FLAGS] & PSH == 0 => {
+                if self.open.len() >= FLOWS {
+                    let h = self.open.remove(0);
+                    self.done.push(h.finish());
+                }
+                self.open.push(Held { frame, tcp: s.tcp, data: s.data, size: s.len - s.data, pieces: 1 });
+            }
+            _ => self.done.push(frame),
+        }
     }
 
-    /// Whether `p` is the very next piece of what is held.
+    fn close(&mut self) {
+        self.done.extend(self.open.drain(..).map(Held::finish));
+    }
+
+    /// Nothing more comes for now: make every frame ready for [`Self::write`].
+    pub fn finish(&mut self) {
+        self.close();
+    }
+
+    /// Give every frame that is ready to `write`.
+    pub fn write(&mut self, mut write: impl FnMut(&[u8])) {
+        for mut f in self.done.drain(..) {
+            write(&f);
+            if self.spare.len() < SPARE {
+                f.clear();
+                self.spare.push(f);
+            }
+        }
+    }
+}
+
+impl Held {
+    fn is_flow(&self, p: &[u8], t: usize) -> bool {
+        let h = &self.frame[NOTE..];
+        let addresses = if t == 20 { 12..20 } else { 8..40 };
+        t == self.tcp && h[t..t + 4] == p[t..t + 4] && h[addresses.clone()] == p[addresses]
+    }
+
+    /// Whether `p`, of the same flow, is the very next piece of what is held.
     fn follows(&self, p: &[u8], s: Segment) -> bool {
-        let Some(h) = self.frame.get(NOTE..).filter(|_| !self.ended && self.pieces > 0) else { return false };
+        let h = &self.frame[NOTE..];
         let new = s.len - s.data;
-        if (s.tcp, s.data) != (self.tcp, self.data) || new > self.size || self.pieces >= MOST || h.len() + new > LONGEST {
+        if s.data != self.data || new > self.size || h.len() + new > LONGEST {
             return false;
         }
         let t = s.tcp;
@@ -236,23 +306,28 @@ impl Joiner {
         let next = |at: usize| u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
         let ip = if t == 20 {
             // all but the length, the number and the checksum; and the numbers count up
-            h[..2] == p[..2] && h[6..10] == p[6..10] && h[12..20] == p[12..20] && (be16(h, 4) + self.pieces) & 0xffff == be16(p, 4)
+            h[..2] == p[..2] && h[6..10] == p[6..10] && (be16(h, 4) + self.pieces) & 0xffff == be16(p, 4)
         } else {
-            h[..4] == p[..4] && h[6..40] == p[6..40]
+            h[..4] == p[..4] && h[6..8] == p[6..8]
         };
-        ip && h[t..t + 4] == p[t..t + 4]
-            && next(t + 4).wrapping_add(held as u32).to_be_bytes() == p[t + 4..t + 8]
+        ip && next(t + 4).wrapping_add(held as u32).to_be_bytes() == p[t + 4..t + 8]
             // what it acknowledges, and its window; then urgent and options
             && h[t + 8..t + 13] == p[t + 8..t + 13]
             && h[t + 14..t + 16] == p[t + 14..t + 16]
             && h[t + 18..self.data] == p[t + 18..s.data]
     }
 
-    /// Write what is held.
-    pub fn flush(&mut self, write: &mut impl FnMut(&[u8])) {
-        if self.frame.is_empty() {
-            return;
-        }
+    /// Put the next piece on; whether it has to be the last.
+    fn add(&mut self, p: &[u8], s: Segment) -> bool {
+        self.frame.extend_from_slice(&p[s.data..]);
+        self.pieces += 1;
+        let last = p[s.tcp + TCP_FLAGS] & PSH;
+        self.frame[NOTE + s.tcp + TCP_FLAGS] |= last;
+        last != 0 || s.len - s.data < self.size || self.pieces >= MOST
+    }
+
+    /// The frame, with its note made out.
+    fn finish(mut self) -> Vec<u8> {
         if self.pieces > 1 {
             let (note, p) = self.frame.split_at_mut(NOTE);
             let total = p.len();
@@ -265,10 +340,7 @@ impl Joiner {
                 note[at..at + 2].copy_from_slice(&(v as u16).to_ne_bytes());
             }
         }
-        write(&self.frame);
-        self.frame.clear();
-        self.pieces = 0;
-        self.ended = false;
+        self.frame
     }
 }
 
@@ -312,11 +384,11 @@ mod tests {
 
     fn join(packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let (mut j, mut out) = (Joiner::default(), vec![]);
-        let mut write = |f: &[u8]| out.push(f.to_vec());
         for p in packets {
-            j.push(p, &mut write);
+            j.push(p);
         }
-        j.flush(&mut write);
+        j.finish();
+        j.write(|f| out.push(f.to_vec()));
         out
     }
 
@@ -371,9 +443,57 @@ mod tests {
             let frames = join(&packets);
             assert!(frames.len() >= 2, "{what}");
             // a packet alone has an empty note and comes out as it went in, right or wrong
-            let out: Vec<Vec<u8>> = frames.iter().flat_map(|f| if f[1] == WHOLE { vec![f[NOTE..].to_vec()] } else { cut(f).unwrap() }).collect();
-            assert_eq!(out, packets, "{what}");
+            let mut out: Vec<Vec<u8>> = frames.iter().flat_map(|f| if f[1] == WHOLE { vec![f[NOTE..].to_vec()] } else { cut(f).unwrap() }).collect();
+            if what == "another flow" {
+                // it may come out later than it went in; its neighbours stay in their order
+                let other = out.iter().position(|p| p[0] == 0x60).expect("it comes out");
+                let other = out.remove(other);
+                out.insert(1, other);
+            }
+            assert!(out == packets, "{what}");
         }
+    }
+
+    /// Four connections whose packets take turns: the kernel's usual case, and once our slowest.
+    #[test]
+    fn flows_that_take_turns_are_each_joined_in_their_own_order() {
+        let flows: Vec<Vec<Vec<u8>>> = (0..4u8)
+            .map(|f| {
+                stream(f % 2 == 1, 30)
+                    .into_iter()
+                    .map(|mut p| {
+                        let t = if p[0] == 0x45 { 20 } else { 40 };
+                        // another port, and the checksum made good
+                        p[t + 1] = p[t + 1].wrapping_add(f);
+                        let was = be16(&p, t + 16);
+                        let sum = was as i64 - i64::from(f);
+                        set16(&mut p, t + 16, if sum < 0 { (sum + 0xffff) as usize } else { sum as usize });
+                        p
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut mixed = vec![];
+        for i in 0..flows[0].len() {
+            mixed.extend(flows.iter().map(|f| f[i].clone()));
+            // an answer to nobody in particular: it must not break the rows
+            mixed.push(vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0, 1, 0, 2, 0, 8, 0, 0]);
+        }
+        let frames = join(&mixed);
+        let tcp: Vec<_> = frames.iter().filter(|f| f[1] != WHOLE).collect();
+        assert_eq!((tcp.len(), frames.len()), (4, 4 + flows[0].len()));
+        for (f, packets) in tcp.iter().zip(&flows) {
+            assert_eq!(&cut(f).unwrap(), packets);
+        }
+    }
+
+    #[test]
+    fn more_flows_than_are_held_lose_nothing() {
+        let packets: Vec<Vec<u8>> = (0..200u32).map(|i| tcp(false, i * 7, i as u16, ACK, &[i as u8; 40])).map(|mut p| { let port = p[39]; set16(&mut p, 22, usize::from(port) * 251 + 1); p }).collect();
+        let mut out: Vec<Vec<u8>> = join(&packets).iter().map(|f| f[NOTE..].to_vec()).collect();
+        let mut want = packets;
+        (out.sort(), want.sort());
+        assert!(out == want);
     }
 
     #[test]

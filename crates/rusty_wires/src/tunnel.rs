@@ -1,28 +1,45 @@
 //! A running tunnel: the engine between an interface, two sockets and the control socket.
+//!
+//! Packets go two ways, and each way has a [`Lane`] with a thread for every core. A thread takes a
+//! batch from its side, asks the engine where each packet belongs, seals or opens them, and puts them
+//! out on the other side. Only one at a time takes a batch, and batches go out in the order they were
+//! taken, so no connection sees its packets out of order. In between, where the cryptography is,
+//! every core works at once; the engine is locked only for its bookkeeping.
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
+use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len};
 use rusty_wires_engine::{Device, HEADROOM, Now, Random, Sink, TAILROOM};
 use rusty_wires_tun::offload::{Joiner, NOTE, split};
-use rusty_wires_tun::{Batch, Sockets, Tun, interface_exists, wait};
+use rusty_wires_tun::{LONGEST, MOST, Sockets, Tun, interface_exists, wait};
 
 use crate::tool::CONTROL_DIR;
 
 /// What fits in an Ethernet frame once this protocol, UDP and IPv6 have had theirs.
 const DEFAULT_MTU: u32 = 1_420;
-/// Reads from one side, of up to 64 packets each, before the other gets a turn.
-const TURN: usize = 16;
+/// A thread stops taking packets once it has this many bytes, so that the next can start on more. The
+/// last read may go past it by [`FRAME`].
+const BATCH: usize = 65_536;
+/// The most one read gives.
+const FRAME: usize = 65_536 + NOTE;
+/// Threads each way, at most. Past a few the reads and writes, one at a time, are the limit.
+const THREADS: usize = 4;
+/// While one socket is busy, the other is still looked at every so many batches.
+const LOOK_EVERY: u64 = 16;
 /// A control request longer than this is not one. A thousand peers fit many times over.
 const MAX_REQUEST: u64 = 16 << 20;
 /// How long one control client may keep the tunnel waiting.
@@ -105,44 +122,125 @@ impl Drop for Control {
     }
 }
 
-/// Where the engine's output goes: gathered, so that one system call takes many. What the network
-/// refuses is lost, as a datagram on the way is.
-struct Wires<'a> {
-    tun: &'a Tun,
-    sockets: &'a Sockets,
-    out: &'a mut Output,
-}
-
-/// What is gathered and not yet given to the kernel. Nothing stays here while the tunnel waits.
+/// What the engine sends of its own accord: handshakes, keepalives, and packets that had waited for one.
 #[derive(Default)]
-struct Output {
-    datagrams: Batch,
-    packets: Joiner,
-}
+struct Aside(Vec<(SocketAddr, Vec<u8>)>);
 
-impl Wires<'_> {
-    fn flush(&mut self) {
-        self.out.datagrams.send(self.sockets);
-        self.out.packets.flush(&mut |f| drop(self.tun.write(f)));
-    }
-}
-
-impl Sink for Wires<'_> {
+impl Sink for Aside {
     fn network(&mut self, to: SocketAddr, datagram: &[u8]) {
-        self.out.datagrams.push(self.sockets, to, datagram);
+        self.0.push((to, datagram.to_vec()));
     }
-    fn tunnel(&mut self, packet: &[u8]) {
-        self.out.packets.push(packet, &mut |f| drop(self.tun.write(f)));
+    /// Never asked: datagrams with packets in them are opened out here, not in the engine.
+    fn tunnel(&mut self, _: &[u8]) {}
+}
+
+impl Aside {
+    /// What the network refuses is lost, as a datagram on the way is.
+    fn send(&mut self, sockets: &Sockets) {
+        for (to, d) in self.0.drain(..) {
+            let _ = sockets.send(to, &d, d.len());
+        }
     }
+}
+
+/// Wakes a thread that waits on descriptors.
+struct Bell {
+    ring: UnixStream,
+    hear: UnixStream,
+}
+
+impl Bell {
+    fn new() -> io::Result<Self> {
+        let (ring, hear) = UnixStream::pair()?;
+        ring.set_nonblocking(true)?;
+        hear.set_nonblocking(true)?;
+        Ok(Self { ring, hear })
+    }
+    fn ring(&self) {
+        // one that does not fit rings already
+        let _ = (&self.ring).write(&[1]);
+    }
+    fn heard(&self) {
+        let mut b = [0; 64];
+        while matches!((&self.hear).read(&mut b), Ok(n) if n == b.len()) {}
+    }
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.hear.as_fd()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // a panic ends the program, so no lock is left by one
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One way through the tunnel: who may take the next batch, and whose batch goes out next.
+struct Lane<S> {
+    taking: Mutex<(u64, S)>,
+    /// The batch that goes out next, and how many threads wait for theirs to be it.
+    turn: Mutex<(u64, u32)>,
+    passed: Condvar,
+}
+
+impl<S> Lane<S> {
+    fn new(state: S) -> Self {
+        Self { taking: Mutex::new((0, state)), turn: Mutex::new((0, 0)), passed: Condvar::new() }
+    }
+
+    /// Take a batch, alone. Its number goes to [`Self::put`], which must follow.
+    fn take<T>(&self, f: impl FnOnce(&mut S) -> Option<T>) -> Option<(u64, T)> {
+        let mut t = lock(&self.taking);
+        let got = f(&mut t.1)?;
+        t.0 += 1;
+        Some((t.0 - 1, got))
+    }
+
+    /// Run `f` when all batches before number `n` are out.
+    fn put(&self, n: u64, f: impl FnOnce()) {
+        let mut turn = lock(&self.turn);
+        while turn.0 != n {
+            turn.1 += 1;
+            turn = self.passed.wait(turn).unwrap_or_else(|e| e.into_inner());
+            turn.1 -= 1;
+        }
+        drop(turn);
+        f();
+        let mut turn = lock(&self.turn);
+        turn.0 += 1;
+        if turn.1 > 0 {
+            self.passed.notify_all();
+        }
+    }
+}
+
+/// What the threads that take datagrams share.
+struct Listening {
+    sockets: Arc<Sockets>,
+    ready: [bool; 2],
+    batches: u64,
 }
 
 struct Tunnel {
     tun: Tun,
-    sockets: Sockets,
-    mark: u32,
-    device: Device<System>,
+    sockets: RwLock<Arc<Sockets>>,
+    device: Mutex<Engine>,
+    /// The interface's, as the engine was last told.
+    mtu: AtomicUsize,
     started: Instant,
-    output: Output,
+    /// For the first thread: something is due earlier, or it is over.
+    bell: Bell,
+    /// For the threads on the sockets: there are new ones.
+    moved: Bell,
+    /// When the interface's MTU was last looked at.
+    outward: Lane<Duration>,
+    inward: Lane<Listening>,
+    end: Mutex<Option<io::Result<()>>>,
+}
+
+struct Engine {
+    device: Device<System>,
+    /// When the first thread wakes by itself.
+    alarm: Option<Duration>,
 }
 
 /// Run `name` until its interface is deleted.
@@ -152,10 +250,38 @@ pub fn run(name: &str) -> Result<(), String> {
     }
     let tun = Tun::create(name, DEFAULT_MTU).map_err(|e| format!("cannot make {name}: {e}"))?;
     let name = tun.name().to_owned();
-    let sockets = Sockets::bind(0, 0).map_err(|e| format!("cannot open a UDP socket: {e}"))?;
+    let sockets = Arc::new(Sockets::bind(0, 0).map_err(|e| format!("cannot open a UDP socket: {e}"))?);
     let control = Control::listen(&name).map_err(|e| format!("cannot listen in {CONTROL_DIR}: {e}"))?;
-    let mut t = Tunnel { tun, sockets, mark: 0, device: Device::new(System, DEFAULT_MTU as usize), started: Instant::now(), output: Output::default() };
+    let bells = Bell::new().and_then(|a| Ok((a, Bell::new()?)));
+    let (bell, moved) = bells.map_err(|e| format!("cannot start: {e}"))?;
+    let t = Arc::new(Tunnel {
+        tun,
+        sockets: RwLock::new(sockets.clone()),
+        device: Mutex::new(Engine { device: Device::new(System, DEFAULT_MTU as usize), alarm: None }),
+        mtu: AtomicUsize::new(DEFAULT_MTU as usize),
+        started: Instant::now(),
+        bell,
+        moved,
+        outward: Lane::new(Duration::ZERO),
+        inward: Lane::new(Listening { sockets, ready: [false; 2], batches: 0 }),
+        end: Mutex::new(None),
+    });
+    for _ in 0..thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS) {
+        for (way, work) in [("outward", Tunnel::outward as fn(&Tunnel)), ("inward", Tunnel::inward)] {
+            let t = t.clone();
+            thread::Builder::new().name(way.into()).spawn(move || work(&t)).map_err(|e| format!("cannot start a thread: {e}"))?;
+        }
+    }
     t.serve(&control).map_err(|e| format!("{name}: {e}"))
+}
+
+/// The same datagram length to one address, standing end to end: one system call.
+struct Run {
+    to: SocketAddr,
+    at: usize,
+    end: usize,
+    each: usize,
+    count: usize,
 }
 
 impl Tunnel {
@@ -163,61 +289,47 @@ impl Tunnel {
         Now { steady: self.started.elapsed(), unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
     }
 
-    fn serve(&mut self, control: &Control) -> io::Result<()> {
-        // a frame of any size, and another for the packets it is cut into
-        let mut buffer = vec![0u8; HEADROOM + 65_536 + TAILROOM];
-        let mut spare = buffer.clone();
-        let mut mtu_checked = Duration::ZERO;
+    fn sockets(&self) -> Arc<Sockets> {
+        self.sockets.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Use the engine, alone. The first thread is woken if that left something due before it would wake.
+    fn with<T>(&self, f: impl FnOnce(&mut Device<System>, Now) -> T) -> T {
+        let mut e = lock(&self.device);
+        // the time is read in here: for the engine it never goes back
+        let done = f(&mut e.device, self.now());
+        let due = e.device.next_tick();
+        if due.is_some_and(|due| e.alarm.is_none_or(|at| due < at)) {
+            e.alarm = due;
+            self.bell.ring();
+        }
+        done
+    }
+
+    fn finish(&self, how: io::Result<()>) {
+        lock(&self.end).get_or_insert(how);
+        self.bell.ring();
+    }
+
+    /// The first thread: timers and the control socket.
+    fn serve(&self, control: &Control) -> io::Result<()> {
+        let mut aside = Aside::default();
         loop {
-            let now = self.now();
-            let due = self.device.next_tick().map(|at| at.saturating_sub(now.steady));
-            let [v4, v6] = self.sockets.as_fds();
-            let ready = wait([Some(self.tun.as_fd()), Some(control.listener.as_fd()), v4, v6], due)?;
-            let now = self.now();
-            if now.steady >= mtu_checked + Duration::from_secs(1) {
-                mtu_checked = now.steady;
-                // whoever set the interface up may have changed it
-                match self.tun.mtu() {
-                    Ok(mtu) => self.device.set_mtu(mtu as usize),
-                    Err(_) if !interface_exists(self.tun.name()) => return Ok(()),
-                    Err(_) => {}
-                }
+            if let Some(how) = lock(&self.end).take() {
+                return how;
             }
-            let mut wires = Wires { tun: &self.tun, sockets: &self.sockets, out: &mut self.output };
+            let due = {
+                let mut e = lock(&self.device);
+                let now = self.now();
+                e.device.tick(now, &mut aside);
+                e.alarm = e.device.next_tick();
+                e.alarm.map(|at| at.saturating_sub(now.steady))
+            };
+            aside.send(&self.sockets());
+            let ready = wait([Some(self.bell.fd()), Some(control.listener.as_fd())], due)?;
             if ready[0] {
-                for _ in 0..TURN {
-                    match self.tun.read(&mut buffer[HEADROOM - NOTE..HEADROOM + 65_536]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            // a frame the kernel got wrong is not one to send
-                            let _ = split(&mut buffer, n, HEADROOM, TAILROOM, &mut spare, |room, len| self.device.from_tunnel_in_place(room, len, now, &mut wires));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        // the interface was deleted: that is how a tunnel is told to end
-                        Err(_) if !interface_exists(self.tun.name()) => return Ok(()),
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+                self.bell.heard();
             }
-            for which in 0..2 {
-                for _ in 0..TURN {
-                    if !ready[2 + which] {
-                        break;
-                    }
-                    match self.sockets.receive(which, &mut buffer) {
-                        Ok(got) => {
-                            for datagram in buffer[..got.len].chunks_mut(got.each) {
-                                self.device.from_network(datagram, got.from, now, &mut wires);
-                            }
-                        }
-                        // an earlier send that bounced is told here too: it is not this socket's end
-                        Err(_) => break,
-                    }
-                }
-            }
-            self.device.tick(now, &mut wires);
-            wires.flush();
             if ready[1]
                 && let Ok((client, _)) = control.listener.accept()
             {
@@ -227,8 +339,195 @@ impl Tunnel {
         }
     }
 
+    /// From this host to the network.
+    fn outward(&self) {
+        // frames as read, each with room to be sealed in; and the datagrams they become
+        let mut frames = vec![0u8; BATCH + HEADROOM + FRAME + TAILROOM];
+        let mut spare = vec![0u8; HEADROOM + FRAME + TAILROOM];
+        let mut out: Vec<u8> = Vec::new();
+        let mut read: Vec<(usize, usize)> = Vec::new();
+        let mut packets: Vec<(usize, usize)> = Vec::new();
+        let mut sealing: Vec<(usize, SocketAddr, Sealing)> = Vec::new();
+        let mut runs: Vec<Run> = Vec::new();
+        let mut aside = Aside::default();
+        loop {
+            let Some((n, ())) = self.outward.take(|mtu_checked| self.take_frames(mtu_checked, &mut frames, &mut read)) else { return };
+            let mtu = self.mtu.load(Relaxed);
+            for (at, len) in read.drain(..) {
+                // a frame the kernel got wrong is not one to send
+                let _ = split(&mut frames[at..], len, HEADROOM, TAILROOM, &mut spare, |room, len| {
+                    packets.push((out.len(), len));
+                    out.extend_from_slice(&[0; HEADROOM]);
+                    out.extend_from_slice(&room[HEADROOM..HEADROOM + len]);
+                    out.resize(out.len() + datagram_len(len, mtu) - HEADROOM - len, 0);
+                });
+            }
+            self.with(|d, now| {
+                for (at, len) in packets.drain(..) {
+                    if let Some((to, s)) = d.prepare_from_tunnel(&out[at + HEADROOM..at + HEADROOM + len], now, &mut aside) {
+                        sealing.push((at, to, s));
+                    }
+                }
+            });
+            for (at, to, s) in sealing.drain(..) {
+                // it has no room only if the MTU changed under it
+                let Ok(len) = s.seal_in_place(&mut out[at..]) else { continue };
+                match runs.last_mut() {
+                    // a shorter one ends its run
+                    Some(r) if r.to == to && r.end == at && len <= r.each && (r.end - r.at) == r.each * r.count && r.count < MOST && at + len - r.at <= LONGEST => {
+                        r.end = at + len;
+                        r.count += 1;
+                    }
+                    _ => runs.push(Run { to, at, end: at + len, each: len, count: 1 }),
+                }
+            }
+            let sockets = self.sockets();
+            self.outward.put(n, || {
+                aside.send(&sockets);
+                for r in runs.drain(..) {
+                    // what the network will not take is lost, like any other datagram
+                    let _ = sockets.send(r.to, &out[r.at..r.end], r.each);
+                }
+            });
+            out.clear();
+        }
+    }
+
+    /// Read what this host sends, up to a batch; where each frame starts in `frames`, and its length.
+    /// None when it is over.
+    fn take_frames(&self, mtu_checked: &mut Duration, frames: &mut [u8], read: &mut Vec<(usize, usize)>) -> Option<()> {
+        let mut used = 0;
+        loop {
+            let error = match self.tun.read(&mut frames[used + HEADROOM - NOTE..used + HEADROOM - NOTE + FRAME]) {
+                Ok(0) => io::ErrorKind::WouldBlock.into(),
+                Ok(n) => {
+                    read.push((used, n));
+                    used += HEADROOM + n + TAILROOM;
+                    if used <= BATCH && read.len() < MOST {
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => e,
+            };
+            match error.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock if !read.is_empty() => break,
+                io::ErrorKind::WouldBlock => {
+                    if let Err(e) = wait([Some(self.tun.as_fd())], None) {
+                        self.finish(Err(e));
+                        return None;
+                    }
+                }
+                _ => {
+                    // the interface was deleted: that is how a tunnel is told to end
+                    self.finish(if interface_exists(self.tun.name()) { Err(error) } else { Ok(()) });
+                    return None;
+                }
+            }
+        }
+        let now = self.started.elapsed();
+        if now >= *mtu_checked + Duration::from_secs(1) {
+            *mtu_checked = now;
+            // whoever set the interface up may have changed it
+            if let Ok(mtu) = self.tun.mtu()
+                && self.mtu.swap(mtu as usize, Relaxed) != mtu as usize
+            {
+                self.with(|d, _| d.set_mtu(mtu as usize));
+            }
+        }
+        Some(())
+    }
+
+    /// From the network to this host.
+    fn inward(&self) {
+        let mut datagrams = vec![0u8; BATCH + FRAME];
+        let mut got: Vec<(usize, usize, SocketAddr)> = Vec::new();
+        let mut opening: Vec<(usize, usize, SocketAddr, Opening)> = Vec::new();
+        let mut opened: Vec<(usize, usize, SocketAddr, Opened)> = Vec::new();
+        let mut packets: Vec<(usize, usize)> = Vec::new();
+        let mut joiner = Joiner::default();
+        let mut aside = Aside::default();
+        loop {
+            let Some((n, sockets)) = self.inward.take(|l| self.take_datagrams(l, &mut datagrams, &mut got)) else { return };
+            self.with(|d, now| {
+                for (at, len, from) in got.drain(..) {
+                    if let Some(o) = d.prepare_from_network(&mut datagrams[at..at + len], from, now, &mut aside) {
+                        opening.push((at, len, from, o));
+                    }
+                }
+            });
+            aside.send(&sockets);
+            for (at, len, from, o) in opening.drain(..) {
+                // not authentic: as if it never came
+                if let Ok(o) = o.open(&mut datagrams[at..at + len]) {
+                    opened.push((at, len, from, o));
+                }
+            }
+            if !opened.is_empty() {
+                self.with(|d, now| {
+                    for (at, len, from, o) in opened.drain(..) {
+                        if let Some(n) = d.accept(&o, &datagrams[at..at + len], from, now, &mut aside) {
+                            packets.push((at + HEADROOM, n));
+                        }
+                    }
+                });
+                aside.send(&sockets);
+            }
+            for (at, len) in packets.drain(..) {
+                joiner.push(&datagrams[at..at + len]);
+            }
+            joiner.finish();
+            self.inward.put(n, || joiner.write(|f| drop(self.tun.write(f))));
+        }
+    }
+
+    /// Receive up to a batch: where each datagram starts, its length and its sender. None when it is over.
+    fn take_datagrams(&self, l: &mut Listening, into: &mut [u8], got: &mut Vec<(usize, usize, SocketAddr)>) -> Option<Arc<Sockets>> {
+        l.batches += 1;
+        let mut look = l.batches.is_multiple_of(LOOK_EVERY);
+        let mut used = 0;
+        loop {
+            let idle = l.ready == [false; 2];
+            if look || idle {
+                look = false;
+                let [v4, v6] = l.sockets.as_fds();
+                match wait([v4, v6, Some(self.moved.fd())], (!idle).then_some(Duration::ZERO)) {
+                    Ok([v4, v6, moved]) => {
+                        l.ready = [v4, v6];
+                        if moved {
+                            self.moved.heard();
+                            l.sockets = self.sockets();
+                            // they are asked, not waited for
+                            l.ready = [true; 2];
+                        }
+                    }
+                    Err(e) => {
+                        self.finish(Err(e));
+                        return None;
+                    }
+                }
+            }
+            for which in 0..2 {
+                while l.ready[which] && used < BATCH {
+                    match l.sockets.receive(which, &mut into[used..used + FRAME]) {
+                        Ok(r) => {
+                            got.extend((0..r.len).step_by(r.each).map(|i| (used + i, r.each.min(r.len - i), r.from)));
+                            used += r.len;
+                        }
+                        // nothing more, or an earlier send that bounced and is told here
+                        Err(_) => l.ready[which] = false,
+                    }
+                }
+            }
+            if !got.is_empty() {
+                return Some(l.sockets.clone());
+            }
+        }
+    }
+
     /// Serve one control client: every request it makes.
-    fn answer(&mut self, mut client: UnixStream) -> io::Result<()> {
+    fn answer(&self, mut client: UnixStream) -> io::Result<()> {
         client.set_nonblocking(false)?;
         client.set_read_timeout(Some(CLIENT_TIME))?;
         client.set_write_timeout(Some(CLIENT_TIME))?;
@@ -250,22 +549,34 @@ impl Tunnel {
     }
 
     fn shown(&self) -> Shown {
-        Shown { private_key: self.device.private_key(), listen_port: self.sockets.port(), fwmark: self.mark, peers: self.device.status().collect() }
+        let sockets = self.sockets();
+        self.with(|d, _| Shown { private_key: d.private_key(), listen_port: sockets.port(), fwmark: sockets.mark(), peers: d.status().collect() })
     }
 
     /// The port and the mark first: if the system refuses those, nothing else has changed.
-    fn apply(&mut self, u: &Update) -> Result<(), Refused> {
+    fn apply(&self, u: &Update) -> Result<(), Refused> {
         let refused = |e: io::Error| if e.kind() == io::ErrorKind::AddrInUse { Refused::AddressInUse } else { Refused::Io };
-        let mark = u.fwmark.unwrap_or(self.mark);
+        let sockets = self.sockets();
+        let mark = u.fwmark.unwrap_or(sockets.mark());
         match u.listen_port {
-            Some(port) if port == 0 || port != self.sockets.port() => self.sockets = Sockets::bind(port, mark).map_err(refused)?,
-            _ => self.sockets.set_mark(mark).map_err(refused)?,
+            Some(port) if port == 0 || port != sockets.port() => self.move_to(Sockets::bind(port, mark).map_err(refused)?, sockets),
+            _ => sockets.set_mark(mark).map_err(refused)?,
         }
-        self.mark = mark;
-        let now = self.now();
-        let mut wires = Wires { tun: &self.tun, sockets: &self.sockets, out: &mut self.output };
-        self.device.apply(u, now, &mut wires);
-        wires.flush();
+        let mut aside = Aside::default();
+        self.with(|d, now| d.apply(u, now, &mut aside));
+        aside.send(&self.sockets());
         Ok(())
+    }
+
+    /// Change sockets, and wait until nobody uses the old ones: whoever asked may want their port next.
+    fn move_to(&self, new: Sockets, old: Arc<Sockets>) {
+        let held = Arc::downgrade(&old);
+        drop(old);
+        *self.sockets.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new);
+        self.moved.ring();
+        let until = Instant::now() + CLIENT_TIME;
+        while held.strong_count() > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
