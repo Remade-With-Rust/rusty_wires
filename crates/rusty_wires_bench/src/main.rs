@@ -172,6 +172,18 @@ impl Pair {
     }
 }
 
+impl Pair {
+    /// New keys: the session is old, so a packet starts a handshake, which then runs to its end. That
+    /// packet itself is lost (only the last datagram is kept).
+    fn rekey(&mut self, packet: &[u8]) {
+        self.packets += 1_300_000;
+        self.send(0, packet);
+        for side in [1, 0, 1] {
+            self.deliver(side);
+        }
+    }
+}
+
 /// An IPv4 packet of `len` bytes from one side to the other.
 fn packet(from: usize, len: usize, n: u32) -> Vec<u8> {
     let mut p: Vec<u8> = (0..len).map(|i| (i as u32 * 31 + n * 7) as u8).collect();
@@ -182,7 +194,9 @@ fn packet(from: usize, len: usize, n: u32) -> Vec<u8> {
 }
 
 /// What goes through: a name, how many other peers there are, and one round's packets.
-const TRAFFIC: [(&str, u32, &[(usize, usize)]); 5] = [
+const TRAFFIC: [(&str, u32, &[(usize, usize)]); 6] = [
+    // a handshake a round, both sides of it
+    ("handshake", 0, &[(0, 100)]),
     // a download: two full packets, one acknowledgement
     ("download", 0, &[(0, 1_420), (0, 1_420), (1, 52)]),
     // a full packet one way
@@ -210,7 +224,7 @@ fn main() {
     let run = |pair: &mut Pair| {
         for _ in 0..rounds {
             for (from, p) in &packets {
-                pair.round(*from, p);
+                if name == "handshake" { pair.rekey(p) } else { pair.round(*from, p) }
             }
         }
     };
@@ -242,7 +256,7 @@ fn main() {
         _ => usage(),
     }
     let passed = pair.out[0].packets + pair.out[1].packets - before;
-    let due = u64::from(rounds) * packets.len() as u64;
+    let due = if name == "handshake" { 0 } else { u64::from(rounds) * packets.len() as u64 };
     if what != "clock" && passed != due {
         eprintln!("{passed} of {due} packets came through");
         std::process::exit(1);
