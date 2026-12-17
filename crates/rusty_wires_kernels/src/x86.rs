@@ -313,36 +313,32 @@ fn limbs(h: [u64; 3]) -> [u64; 5] {
     [h[0] & LIMB, (h[0] >> 26) & LIMB, (h[0] >> 52 | h[1] << 12) & LIMB, (h[1] >> 14) & LIMB, h[1] >> 40 | h[2] << 24]
 }
 
-/// A number in limbs times itself. 2^130, which is five limbs, is 5.
-#[inline(always)]
-fn square([a, b, c, d, e]: [u64; 5]) -> [u64; 5] {
-    let d0 = a * a + 10 * (b * e + c * d);
-    let d1 = 2 * a * b + 10 * c * e + 5 * d * d + (d0 >> 26);
-    let d2 = 2 * a * c + b * b + 10 * d * e + (d1 >> 26);
-    let d3 = 2 * (a * d + b * c) + 5 * e * e + (d2 >> 26);
-    let d4 = 2 * (a * e + b * d) + c * c + (d3 >> 26);
-    let low = (d0 & LIMB) + 5 * (d4 >> 26);
-    [low & LIMB, (d1 & LIMB) + (low >> 26), d2 & LIMB, d3 & LIMB, d4 & LIMB]
-}
-
 /// A multiplier for four numbers at once: its limbs, then the same times five.
 #[repr(C)]
 struct By([__m256i; 10]);
 
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn by(powers: [[u64; 5]; 4]) -> By {
-    By(core::array::from_fn(|i| {
-        let of = |p: usize| (powers[p][i % 5] * if i < 5 { 1 } else { 5 }) as i64;
-        _mm256_set_epi64x(of(3), of(2), of(1), of(0))
-    }))
+fn by(limbs: [__m256i; 5]) -> By {
+    let five = |v: __m256i| _mm256_add_epi32(v, _mm256_slli_epi32::<2>(v));
+    let [a, b, c, d, e] = limbs;
+    By([a, b, c, d, e, five(a), five(b), five(c), five(d), five(e)])
 }
 
-/// [`by`] with all four the same.
+/// [`by`] with the first lane's number in all four.
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn same_by(power: [u64; 5]) -> By {
-    By(core::array::from_fn(|i| _mm256_set1_epi64x((power[i % 5] * if i < 5 { 1 } else { 5 }) as i64)))
+fn by_first(b: &By) -> By {
+    By(core::array::from_fn(|i| _mm256_broadcastq_epi64(_mm256_castsi256_si128(b.0[i]))))
+}
+
+/// [`limbs`] of four numbers at once.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn limbs_of(n: [[u64; 3]; 4]) -> [__m256i; 5] {
+    let word = |i: usize| _mm256_set_epi64x(n[3][i] as i64, n[2][i] as i64, n[1][i] as i64, n[0][i] as i64);
+    let [a, b, c, d, e] = cut(word(0), word(1));
+    [a, b, c, d, _mm256_or_si256(e, _mm256_slli_epi64::<24>(word(2)))]
 }
 
 /// The low halves of `a`'s four lanes times those of the multiplier's limb at byte `AT`, which is
@@ -408,21 +404,28 @@ fn carry([d0, d1, d2, d3, d4]: [__m256i; 5]) -> [__m256i; 5] {
     [d0, d1, d2, low(d3), d4]
 }
 
-/// Four blocks as limbs, with the bit past the end of each. Blocks stand in the order 0, 2, 1, 3.
+/// Four numbers of 128 bits, given as their low and high words, in limbs.
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn split(b: &[u8; 64]) -> [__m256i; 5] {
+fn cut(lo: __m256i, hi: __m256i) -> [__m256i; 5] {
     let limb = _mm256_set1_epi64x(LIMB as i64);
-    let (halves, _) = b.as_chunks::<32>();
-    let (x, y) = (load(&halves[0]), load(&halves[1]));
-    let (lo, hi) = (_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
     [
         _mm256_and_si256(lo, limb),
         _mm256_and_si256(_mm256_srli_epi64::<26>(lo), limb),
         _mm256_and_si256(_mm256_or_si256(_mm256_srli_epi64::<52>(lo), _mm256_slli_epi64::<12>(hi)), limb),
         _mm256_and_si256(_mm256_srli_epi64::<14>(hi), limb),
-        _mm256_or_si256(_mm256_srli_epi64::<40>(hi), _mm256_set1_epi64x(1 << 24)),
+        _mm256_srli_epi64::<40>(hi),
     ]
+}
+
+/// Four blocks as limbs, with the bit past the end of each. Blocks stand in the order 0, 2, 1, 3.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn split(b: &[u8; 64]) -> [__m256i; 5] {
+    let (halves, _) = b.as_chunks::<32>();
+    let (x, y) = (load(&halves[0]), load(&halves[1]));
+    let [a, b, c, d, e] = cut(_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
+    [a, b, c, d, _mm256_or_si256(e, _mm256_set1_epi64x(1 << 24))]
 }
 
 /// `h = h * r^4 + block`, for each group of four.
@@ -457,15 +460,16 @@ fn absorb(mac: &mut Poly1305, fours: &[[u8; 64]]) {
     let r2 = mac.times_r(r1);
     let r3 = mac.times_r(r2);
     let r4 = mac.times_r(r3);
-    let (r1, r2, r3, r4) = (limbs(r1), limbs(r2), limbs(r3), limbs(r4));
-    let r8 = square(r4);
+    // each block by the power it is still short of at the end
+    let each = by(limbs_of([r4, r2, r3, r1]));
+    let r4 = by_first(&each);
+    let r8 = by(carry(product([r4.0[0], r4.0[1], r4.0[2], r4.0[3], r4.0[4]], &r4)));
 
     // what came before goes with the first block
     let before = limbs(mac.h);
     let h = plus(split(head), core::array::from_fn(|i| _mm256_set_epi64x(0, 0, 0, before[i] as i64)));
-    let h = run(h, &same_by(r4), &same_by(r8), body);
-    // each block by the power it is still short of
-    let h = carry(product(h, &by([r4, r2, r3, r1])));
+    let h = run(h, &r4, &r8, body);
+    let h = carry(product(h, &each));
     let l: [u64; 5] = core::array::from_fn(|i| {
         let two = _mm_add_epi64(_mm256_castsi256_si128(h[i]), _mm256_extracti128_si256::<1>(h[i]));
         _mm_extract_epi64::<0>(two) as u64 + _mm_extract_epi64::<1>(two) as u64
