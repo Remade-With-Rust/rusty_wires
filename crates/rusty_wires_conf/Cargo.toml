@@ -1,15 +1,17 @@
 [package]
 name = "rusty_wires_conf"
 description = "WireGuard's configuration files and control protocol, read and written in pure Rust"
-repository = "https://github.com/Remade-With-Rust/rusty_wires"
+repository.workspace = true
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 base64ct = { version = "1.8.3", features = ["alloc"] }
-rusty_wires_engine = { path = "../rusty_wires_engine" }
+rusty_wires_engine.workspace = true
 
 [lints]
 workspace = true

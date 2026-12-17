@@ -3,10 +3,20 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-publish = false
+repository = "https://github.com/Remade-With-Rust/rusty_wires"
+readme = "README.md"
+keywords = ["wireguard", "vpn", "tunnel", "noise", "network"]
+categories = ["network-programming", "cryptography"]
+
+[workspace.dependencies]
+rusty_wires_conf = { version = "0.1.0", path = "crates/rusty_wires_conf" }
+rusty_wires_engine = { version = "0.1.0", path = "crates/rusty_wires_engine" }
+rusty_wires_kernels = { version = "0.1.0", path = "crates/rusty_wires_kernels" }
+rusty_wires_proto = { version = "0.1.0", path = "crates/rusty_wires_proto" }
+rusty_wires_tun = { version = "0.1.0", path = "crates/rusty_wires_tun" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -2,8 +2,12 @@
 //! implementation loses at its ends (a batch of keystream for a 32-byte key, another for a few
 //! trailing bytes) is most of what there is to win here.
 //!
-//! Each kernel has a portable twin, which is the one the vector code is tested against and what
-//! runs where there is none. No branch and no address depends on a key or on data.
+//! The vector code is for x86-64 with AVX2 and BMI2. On 64-bit Arm the ChaCha20 is RustCrypto's, used
+//! in whole batches. Each kernel has a portable twin, which is the one the vector code is tested
+//! against and what runs where there is none.
+//!
+//! **Experimental.** Tested against RustCrypto, curve25519-dalek, the RFCs' vectors and WireGuard's
+//! own Go implementation, and reviewed by nobody outside. No branch and no address depends on a key or on data.
 
 #![no_std]
 #![deny(missing_docs)]
@@ -12,7 +16,10 @@
 extern crate std;
 
 mod blake2s;
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 mod chacha;
+#[cfg(any(test, target_arch = "aarch64"))]
+mod neon;
 mod poly1305;
 mod x25519;
 #[cfg(target_arch = "x86_64")]
@@ -42,8 +49,17 @@ impl Key {
             // SAFETY: AVX2 and BMI2 are there, which is all this asks.
             return unsafe { x86::seal(&state, aad, data) };
         }
-        let mac_key = chacha::apply(state, data);
-        poly1305::tag(&mac_key, aad, data)
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (stream, mac_key) = neon::Stream::new(&state);
+            stream.apply(data);
+            poly1305::tag(&mac_key, aad, data)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mac_key = chacha::apply(state, data);
+            poly1305::tag(&mac_key, aad, data)
+        }
     }
 
     /// Decrypt `data` in place if `tag` is right; whether it was. If not, `data` is as it came.
@@ -55,12 +71,24 @@ impl Key {
             // SAFETY: AVX2 and BMI2 are there, which is all this asks.
             return unsafe { x86::open(&state, aad, data, tag) };
         }
-        let mac_key = chacha::apply(state, &mut []);
-        let right = same(&poly1305::tag(&mac_key, aad, data), tag);
-        if right {
-            chacha::apply(state, data);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (stream, mac_key) = neon::Stream::new(&state);
+            let right = same(&poly1305::tag(&mac_key, aad, data), tag);
+            if right {
+                stream.apply(data);
+            }
+            right
         }
-        right
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mac_key = chacha::apply(state, &mut []);
+            let right = same(&poly1305::tag(&mac_key, aad, data), tag);
+            if right {
+                chacha::apply(state, data);
+            }
+            right
+        }
     }
 
     fn state(&self, counter: u64) -> [u32; 16] {

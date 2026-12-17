@@ -1,5 +1,5 @@
 //! The Linux side of a tunnel: its network interface, the marked UDP sockets its datagrams travel
-//! on, and waiting for either. This is the one crate with `unsafe` in it, for the system calls the
+//! on, and waiting for either. There is `unsafe` in it, for the system calls the
 //! standard library does not offer; each is behind a safe function that owns what it touches.
 //!
 //! A system call costs a small tunnel more than sealing a packet does, so each carries as many
