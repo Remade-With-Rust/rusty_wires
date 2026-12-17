@@ -2,8 +2,8 @@
 //! implementation loses at its ends (a batch of keystream for a 32-byte key, another for a few
 //! trailing bytes) is most of what there is to win here.
 //!
-//! The vector code is for x86-64 with AVX2 and BMI2. On 64-bit Arm the ChaCha20 is in NEON and
-//! the rest portable. Each kernel has a portable twin, which is the one the vector code is tested
+//! The vector code is for x86-64 with AVX2 and BMI2. On 64-bit Arm the ChaCha20 and the
+//! Poly1305 are in NEON and the rest is portable. Each kernel has a portable twin, which is the one the vector code is tested
 //! against and what runs where there is none.
 //!
 //! **Experimental.** Tested against RustCrypto, curve25519-dalek, the RFCs' vectors and WireGuard's
@@ -22,6 +22,7 @@ mod chacha;
 compile_error!("64-bit Arm without NEON is not supported");
 #[cfg(target_arch = "aarch64")]
 mod neon;
+#[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 mod poly1305;
 mod x25519;
 #[cfg(target_arch = "x86_64")]
@@ -265,6 +266,9 @@ mod tests {
                 // SAFETY: AVX2 and BMI2 are there.
                 assert_eq!(unsafe { x86::tag(&key, &[], &data) }, expected, "{seed}");
             }
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is part of the target.
+            assert_eq!(unsafe { neon::tag(&key, &[], &data) }, expected, "{seed}");
             assert_eq!(expected, poly1305::tag(&key, &[], &data));
         }
     }

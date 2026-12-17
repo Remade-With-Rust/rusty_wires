@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use rusty_wires_engine::proto::SecretKey;
 use rusty_wires_engine::proto::datagram_len;
-use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, Random, Sink, TAILROOM, Update};
-use rusty_wires_tun::offload::{Joiner, NOTE, split};
+use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, Random, Sink, Update};
+use rusty_wires_tun::offload::{Cut, Joiner, NOTE, split};
 
 struct Counting;
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -294,13 +294,13 @@ fn interface(what: &str, rounds: u32) {
         for _ in 0..rounds {
             cutter.cut(&f);
         }
-        println!("{} packets", cutter.packets.len());
+        println!("{} packets", cutter.out.packets.len());
         return;
     }
     let flows: Vec<Vec<Vec<u8>>> = (0..4)
         .map(|i| {
             cutter.cut(&frame(i));
-            cutter.packets.iter().map(|(at, len)| cutter.out[at + HEADROOM..at + HEADROOM + len].to_vec()).collect()
+            cutter.out.packets.iter().map(|(at, len)| cutter.out.bytes[at + HEADROOM..at + HEADROOM + len].to_vec()).collect()
         })
         .collect();
     let mut joiner = Joiner::default();
@@ -318,33 +318,19 @@ fn interface(what: &str, rounds: u32) {
 }
 
 /// The way out, up to where a packet stands ready to be sealed.
+#[derive(Default)]
 struct Cutter {
     room: Vec<u8>,
-    spare: Vec<u8>,
-    out: Vec<u8>,
-    packets: Vec<(usize, usize)>,
-}
-
-impl Default for Cutter {
-    fn default() -> Self {
-        Self { room: vec![0; 70_000], spare: vec![0; 70_000], out: vec![], packets: vec![] }
-    }
+    out: Cut,
 }
 
 impl Cutter {
     fn cut(&mut self, frame: &[u8]) {
         self.out.clear();
-        self.packets.clear();
         // as if read from the interface
-        self.room[HEADROOM - NOTE..HEADROOM - NOTE + frame.len()].copy_from_slice(frame);
-        let (out, packets) = (&mut self.out, &mut self.packets);
-        split(&mut self.room, frame.len(), HEADROOM, TAILROOM, &mut self.spare, |room, len| {
-            packets.push((out.len(), len));
-            out.extend_from_slice(&[0; HEADROOM]);
-            out.extend_from_slice(&room[HEADROOM..HEADROOM + len]);
-            out.resize(out.len() + datagram_len(len, 1_420) - HEADROOM - len, 0);
-        })
-        .expect("a good frame");
+        self.room.clear();
+        self.room.extend_from_slice(frame);
+        split(&mut self.room, HEADROOM, |len| datagram_len(len, 1_420) - HEADROOM - len, &mut self.out).expect("a good frame");
     }
 }
 

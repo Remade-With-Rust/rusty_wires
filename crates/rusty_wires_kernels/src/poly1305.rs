@@ -88,7 +88,7 @@ impl Poly1305 {
     }
 
     /// `a * r`, reduced as far as between blocks.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[cfg_attr(target_arch = "x86_64", inline(always))]
     pub fn times_r(&self, a: [u64; 3]) -> [u64; 3] {
         let [r0, r1] = self.r;
@@ -102,7 +102,7 @@ impl Poly1305 {
     }
 
     /// The sum, from five limbs of 26 bits that may each be some bits longer.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn set(&mut self, l: [u64; 5]) {
         let low = u128::from(l[0]) + (u128::from(l[1]) << 26) + (u128::from(l[2]) << 52) + (u128::from(l[3]) << 78);
         // the last limb starts at bit 104: 24 bits of it fit

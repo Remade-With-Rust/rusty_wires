@@ -1,4 +1,5 @@
-//! ChaCha20 on 64-bit Arm, four blocks at a time, one word of all four to a register.
+//! ChaCha20 and Poly1305 on 64-bit Arm. The cipher takes four blocks at a time, one word
+//! of all four to a register; the MAC takes four of its own, in two lanes.
 //!
 //! A message's first batch gives the MAC's key and the keystream of its first 192 bytes, so that
 //! nothing is made for the key alone. A full packet of 1,420 bytes is then exactly six batches.
@@ -6,12 +7,10 @@
 //! NEON is part of every 64-bit Arm target here, so there is nothing to detect. [`crate::chacha`] gives
 //! the same bytes a block at a time, and is what this is tested against.
 
-use core::arch::aarch64::{
-    uint8x16_t, uint32x4_t, vaddq_u32, vdupq_n_u32, veorq_u8, veorq_u32, vld1q_u8, vld1q_u32, vqtbl1q_u8, vreinterpretq_u8_u32, vreinterpretq_u16_u32, vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64,
-    vreinterpretq_u64_u32, vrev32q_u16, vshlq_n_u32, vsriq_n_u32, vst1q_u8, vtrn1q_u32, vtrn1q_u64, vtrn2q_u32, vtrn2q_u64,
-};
+#[allow(clippy::wildcard_imports)]
+use core::arch::aarch64::*;
 
-use crate::poly1305;
+use crate::poly1305::Poly1305;
 
 const BLOCK: usize = 64;
 const BLOCKS: usize = 4;
@@ -87,6 +86,152 @@ fn xor(data: &mut [u8], stream: &[uint8x16_t]) {
     }
 }
 
+/// Five limbs of 26 bits.
+type Limbs = [u32; 5];
+
+const LIMB: u64 = (1 << 26) - 1;
+
+fn limbs(h: [u64; 3]) -> Limbs {
+    [h[0] & LIMB, h[0] >> 26 & LIMB, (h[0] >> 52 | h[1] << 12) & LIMB, h[1] >> 14 & LIMB, h[1] >> 40 | h[2] << 24].map(|l| l as u32)
+}
+
+/// Three words plus a whole block, whose bit 128 is set.
+fn plus(h: [u64; 3], b: &[u8; 16]) -> [u64; 3] {
+    let (low, carry) = (u128::from(h[0]) | u128::from(h[1]) << 64).overflowing_add(u128::from_le_bytes(*b));
+    [low as u64, (low >> 64) as u64, h[2] + 1 + u64::from(carry)]
+}
+
+/// A power of r as the products take it. What passes 2^130 comes back five times, so limbs 1 to 4 are
+/// there five times as well.
+struct Factor {
+    /// Limbs 0 to 3.
+    f: uint32x4_t,
+    /// Limbs 1 to 4, five times.
+    g: uint32x4_t,
+    /// Limb 4.
+    l: uint32x4_t,
+}
+
+impl Factor {
+    #[target_feature(enable = "neon")]
+    fn new(h: [u64; 3]) -> Self {
+        let l = limbs(h);
+        Self { f: words(&[l[0], l[1], l[2], l[3]]), g: words(&[5 * l[1], 5 * l[2], 5 * l[3], 5 * l[4]]), l: vdupq_n_u32(l[4]) }
+    }
+}
+
+/// `d + a·f[LANE]`, as [`vmlal_laneq_u32`] says it. Given that, LLVM 23 takes a third of the products
+/// apart into 64-bit multiplications of single lanes, at four times the instructions: so it is not told.
+#[inline]
+#[target_feature(enable = "neon")]
+fn add_product<const LANE: i32>(mut d: uint64x2_t, a: uint32x2_t, f: uint32x4_t) -> uint64x2_t {
+    // SAFETY: arithmetic on these registers alone.
+    unsafe {
+        core::arch::asm!("umlal {d:v}.2d, {a:v}.2s, {f:v}.s[{lane}]", d = inout(vreg) d, a = in(vreg) a, f = in(vreg) f, lane = const LANE, options(pure, nomem, nostack, preserves_flags));
+    }
+    d
+}
+
+/// `a·f[LANE]`; see [`add_product`].
+#[inline]
+#[target_feature(enable = "neon")]
+fn product<const LANE: i32>(a: uint32x2_t, f: uint32x4_t) -> uint64x2_t {
+    let d;
+    // SAFETY: arithmetic on these registers alone.
+    unsafe {
+        core::arch::asm!("umull {d:v}.2d, {a:v}.2s, {f:v}.s[{lane}]", d = lateout(vreg) d, a = in(vreg) a, f = in(vreg) f, lane = const LANE, options(pure, nomem, nostack, preserves_flags));
+    }
+    d
+}
+
+/// Below this many whole blocks the powers of r cost more than they save.
+const ENOUGH: usize = 26;
+
+/// Take whole blocks, four at a time, as far as that goes; how many bytes.
+///
+/// Odd blocks gather in one lane and even ones in the other. A step is `h = h·r^4 + [a, b]·r^2 + [c, d]`
+/// in each lane, reduced once; the lanes meet at the end as `odd·r^2 + even·r`.
+#[target_feature(enable = "neon")]
+fn mac_blocks(mac: &mut Poly1305, data: &[u8]) -> usize {
+    let (blocks, _) = data.as_chunks::<16>();
+    if blocks.len() < ENOUGH {
+        return 0;
+    }
+    let (start, rest) = blocks.split_at(2);
+    let (steps, _) = rest.as_flattened().as_chunks::<64>();
+
+    let r2 = mac.times_r([mac.r[0], mac.r[1], 0]);
+    let r4 = mac.times_r(mac.times_r(r2));
+    let (p, q) = (Factor::new(r4), Factor::new(r2));
+    let (mask, mask32, top) = (vdupq_n_u64(LIMB), vdupq_n_u32(LIMB as u32), vdupq_n_u32(1 << 24));
+
+    let (odd, even) = (limbs(plus(mac.h, &start[0])), limbs(plus([0; 3], &start[1])));
+    let [mut h0, mut h1, mut h2, mut h3, mut h4]: [uint32x2_t; 5] = core::array::from_fn(|i| vset_lane_u32::<1>(even[i], vdup_n_u32(odd[i])));
+    for step in steps {
+        // SAFETY: `step` is sixty-four readable bytes, which is what this loads, and it asks for no more
+        // than the bytes' own alignment.
+        let uint32x4x4_t(w0, w1, w2, w3) = unsafe { vld4q_u32(step.as_ptr().cast()) };
+        let m0 = vandq_u32(w0, mask32);
+        let m1 = vandq_u32(vsriq_n_u32::<26>(vshlq_n_u32::<6>(w1), w0), mask32);
+        let m2 = vandq_u32(vsriq_n_u32::<20>(vshlq_n_u32::<12>(w2), w1), mask32);
+        let m3 = vandq_u32(vsriq_n_u32::<14>(vshlq_n_u32::<18>(w3), w2), mask32);
+        let m4 = vorrq_u32(vshrq_n_u32::<8>(w3), top);
+        let (a0, a1, a2, a3, a4) = (vget_low_u32(m0), vget_low_u32(m1), vget_low_u32(m2), vget_low_u32(m3), vget_low_u32(m4));
+
+        // Limb i times limb k is of limb i + k, or five times of i + k - 5. Every factor is below 2^29
+        // and every h and a below 2^27, so ten products stay below 2^60.
+        macro_rules! sum {
+            ($(($h:ident, $a:ident, $part:ident, $lane:literal)),*) => {{
+                let mut d = None;
+                $(d = Some(match d { None => product::<$lane>($h, p.$part), Some(d) => add_product::<$lane>(d, $h, p.$part) });)*
+                $(d = d.map(|d| add_product::<$lane>(d, $a, q.$part));)*
+                let Some(d) = d else { unreachable!() };
+                d
+            }};
+        }
+        let d0 = sum!((h0, a0, f, 0), (h1, a1, g, 3), (h2, a2, g, 2), (h3, a3, g, 1), (h4, a4, g, 0));
+        let d1 = sum!((h0, a0, f, 1), (h1, a1, f, 0), (h2, a2, g, 3), (h3, a3, g, 2), (h4, a4, g, 1));
+        let d2 = sum!((h0, a0, f, 2), (h1, a1, f, 1), (h2, a2, f, 0), (h3, a3, g, 3), (h4, a4, g, 2));
+        let d3 = sum!((h0, a0, f, 3), (h1, a1, f, 2), (h2, a2, f, 1), (h3, a3, f, 0), (h4, a4, g, 3));
+        let d4 = sum!((h1, a1, f, 3), (h2, a2, f, 2), (h3, a3, f, 1), (h4, a4, f, 0));
+        let d4 = add_product::<0>(add_product::<0>(d4, h0, p.l), a0, q.l);
+        let (d0, d1, d2, d3, d4) = (vaddw_high_u32(d0, m0), vaddw_high_u32(d1, m1), vaddw_high_u32(d2, m2), vaddw_high_u32(d3, m3), vaddw_high_u32(d4, m4));
+
+        // two chains of carries at once: 0 1 2 3 4, and 3 4 0 1
+        let (d1, d4) = (vsraq_n_u64::<26>(d1, d0), vsraq_n_u64::<26>(d4, d3));
+        let (d0, d3) = (vandq_u64(d0, mask), vandq_u64(d3, mask));
+        let over = vshrq_n_u64::<26>(d4);
+        let d2 = vsraq_n_u64::<26>(d2, d1);
+        let d0 = vaddq_u64(d0, vaddq_u64(over, vshlq_n_u64::<2>(over)));
+        let (d1, d4) = (vandq_u64(d1, mask), vandq_u64(d4, mask));
+        let d3 = vsraq_n_u64::<26>(d3, d2);
+        let d1 = vsraq_n_u64::<26>(d1, d0);
+        let (d2, d0) = (vandq_u64(d2, mask), vandq_u64(d0, mask));
+        let d4 = vsraq_n_u64::<26>(d4, d3);
+        let d3 = vandq_u64(d3, mask);
+        (h0, h1, h2, h3, h4) = (vmovn_u64(d0), vmovn_u64(d1), vmovn_u64(d2), vmovn_u64(d3), vmovn_u64(d4));
+    }
+
+    let h = [h0, h1, h2, h3, h4];
+    mac.set(h.map(|v| vget_lane_u32::<0>(v).into()));
+    let z = mac.times_r(mac.h);
+    mac.set(h.map(|v| vget_lane_u32::<1>(v).into()));
+    let (low, carry) = (u128::from(z[0]) | u128::from(z[1]) << 64).overflowing_add(u128::from(mac.h[0]) | u128::from(mac.h[1]) << 64);
+    mac.h = mac.times_r([low as u64, (low >> 64) as u64, z[2] + mac.h[2] + u64::from(carry)]);
+    32 + 64 * steps.len()
+}
+
+/// [`crate::poly1305::tag`].
+#[target_feature(enable = "neon")]
+pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    let mut mac = Poly1305::new(key);
+    mac.padded(aad);
+    let done = mac_blocks(&mut mac, data);
+    mac.padded(&data[done..]);
+    mac.lengths(aad.len(), data.len());
+    mac.finish()
+}
+
 /// One message's keystream: its first batch is made, the rest is not.
 struct Stream<'a> {
     state: &'a [u32; 16],
@@ -122,14 +267,14 @@ impl<'a> Stream<'a> {
 pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
     let (stream, mac_key) = Stream::new(state);
     stream.apply(data);
-    poly1305::tag(&mac_key, aad, data)
+    tag(&mac_key, aad, data)
 }
 
 /// [`crate::Key::open`], from its state.
 #[target_feature(enable = "neon")]
 pub(crate) fn open(state: &[u32; 16], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
     let (stream, mac_key) = Stream::new(state);
-    let right = crate::same(&poly1305::tag(&mac_key, aad, data), tag);
+    let right = crate::same(&self::tag(&mac_key, aad, data), tag);
     if right {
         stream.apply(data);
     }

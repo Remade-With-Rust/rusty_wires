@@ -82,19 +82,43 @@ fn set_length(p: &mut [u8], header: usize, total: usize) {
     }
 }
 
-/// Give every packet of `frame` to `each`: as a buffer, and the packet's length in it. The frame is
-/// `len` bytes at `headroom - NOTE` in `room`, so its packet starts at `headroom`; so does each one
-/// given, and `tailroom` bytes are free after it. `spare` is as large a buffer as `room`.
-pub fn split(room: &mut [u8], len: usize, headroom: usize, tailroom: usize, spare: &mut [u8], mut each: impl FnMut(&mut [u8], usize)) -> Result<(), BadFrame> {
-    let len = len.checked_sub(NOTE).filter(|n| *n >= 20).ok_or(BadFrame)?;
-    let start = headroom.checked_sub(NOTE).ok_or(BadFrame)?;
-    if room.len() < headroom + len + tailroom {
-        return Err(BadFrame);
+/// Packets standing in one buffer, each with room around it to be sealed in.
+#[derive(Debug, Default)]
+pub struct Cut {
+    /// The packets and the room around them.
+    pub bytes: Vec<u8>,
+    /// Where each packet's room starts, and the packet's length.
+    pub packets: Vec<(usize, usize)>,
+}
+
+impl Cut {
+    /// No packets. The buffer is kept.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.packets.clear();
     }
-    let note: [u8; NOTE] = core::array::from_fn(|i| room[start + i]);
+
+    /// The next packet, from parts that follow each other, and `after` bytes of room.
+    fn put(&mut self, headroom: usize, head: &[u8], data: &[u8], after: usize) -> &mut [u8] {
+        let at = self.bytes.len();
+        let len = head.len() + data.len();
+        self.packets.push((at, len));
+        self.bytes.reserve(headroom + len + after);
+        self.bytes.resize(at + headroom, 0);
+        self.bytes.extend_from_slice(head);
+        self.bytes.extend_from_slice(data);
+        self.bytes.resize(at + headroom + len + after, 0);
+        &mut self.bytes[at + headroom..at + headroom + len]
+    }
+}
+
+/// Put every packet of `frame`, as read from the interface, into `out`: each after `headroom` bytes and
+/// before as many as `after` says for its length.
+pub fn split(frame: &mut [u8], headroom: usize, after: impl Fn(usize) -> usize, out: &mut Cut) -> Result<(), BadFrame> {
+    let (note, p) = frame.split_first_chunk_mut::<NOTE>().filter(|(_, p)| p.len() >= 20).ok_or(BadFrame)?;
+    let len = p.len();
     let (checksum, kind) = (note[0] & NEEDS_CHECKSUM != 0, note[1] & !ECN);
-    let (size, from, field) = (note16(&note, 4), note16(&note, 6), note16(&note, 8));
-    let p = &mut room[headroom..headroom + len];
+    let (size, from, field) = (note16(note, 4), note16(note, 6), note16(note, 8));
     if kind == WHOLE {
         if checksum {
             // the sender left the sum of the pseudo-header there and the rest to us
@@ -105,7 +129,7 @@ pub fn split(room: &mut [u8], len: usize, headroom: usize, tailroom: usize, spar
             // UDP says "no checksum" with a zero, so a sum that is zero is sent as its other form
             put_sum(p, from + field, if s == 0 && field == 6 { 0xffff } else { s });
         }
-        each(room, len);
+        out.put(headroom, p, &[], after(len));
         return Ok(());
     }
 
@@ -116,7 +140,7 @@ pub fn split(room: &mut [u8], len: usize, headroom: usize, tailroom: usize, spar
     };
     let headers = from + transport;
     let least = if p[0] >> 4 == 4 { 20 } else { 40 };
-    if size == 0 || headers >= len || from < least || transport < 8 || (protocol == 6 && transport < 20) || spare.len() < headroom + headers + size + tailroom {
+    if size == 0 || headers >= len || from < least || transport < 8 || (protocol == 6 && transport < 20) {
         return Err(BadFrame);
     }
     let (head, data) = p.split_at(headers);
@@ -124,9 +148,7 @@ pub fn split(room: &mut [u8], len: usize, headroom: usize, tailroom: usize, spar
     let pieces = data.len().div_ceil(size);
     for (i, piece) in data.chunks(size).enumerate() {
         let total = headers + piece.len();
-        let out = &mut spare[headroom..headroom + total];
-        out[..headers].copy_from_slice(head);
-        out[headers..].copy_from_slice(piece);
+        let out = out.put(headroom, head, piece, after(total));
         if head[0] >> 4 == 4 {
             set16(out, 4, id.wrapping_add(i));
         }
@@ -147,7 +169,6 @@ pub fn split(room: &mut [u8], len: usize, headroom: usize, tailroom: usize, spar
         put_sum(out, at, 0);
         let s = !fold(sum(pseudo(out, protocol, total - from), &out[from..]));
         put_sum(out, at, if s == 0 && protocol == 17 { 0xffff } else { s });
-        each(spare, total);
     }
     Ok(())
 }
@@ -393,11 +414,15 @@ mod tests {
     }
 
     fn cut(frame: &[u8]) -> Result<Vec<Vec<u8>>, BadFrame> {
-        let mut room = vec![0; 70_000];
-        room[HEAD - NOTE..HEAD - NOTE + frame.len()].copy_from_slice(frame);
-        let mut out = vec![];
-        split(&mut room, frame.len(), HEAD, TAIL, &mut vec![0; 70_000], |room, len| out.push(room[HEAD..HEAD + len].to_vec()))?;
-        Ok(out)
+        let mut out = Cut::default();
+        split(&mut frame.to_vec(), HEAD, |_| TAIL, &mut out)?;
+        let mut end = 0;
+        for (at, len) in &out.packets {
+            assert_eq!(*at, end, "they stand end to end");
+            end += HEAD + len + TAIL;
+        }
+        assert_eq!(out.bytes.len(), end);
+        Ok(out.packets.iter().map(|(at, len)| out.bytes[at + HEAD..at + HEAD + len].to_vec()).collect())
     }
 
     /// A stream of `n` full segments and a short one.

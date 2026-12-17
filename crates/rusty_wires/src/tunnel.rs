@@ -23,8 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
 use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len};
-use rusty_wires_engine::{Device, HEADROOM, Now, Random, Sink, TAILROOM};
-use rusty_wires_tun::offload::{Joiner, NOTE, split};
+use rusty_wires_engine::{Device, HEADROOM, Now, Random, Sink};
+use rusty_wires_tun::offload::{Cut, Joiner, split};
+use rusty_wires_tun::offload;
 use rusty_wires_tun::{LONGEST, MOST, Sockets, Tun, interface_exists, wait};
 
 use crate::tool::CONTROL_DIR;
@@ -35,7 +36,7 @@ const DEFAULT_MTU: u32 = 1_420;
 /// last read may go past it by [`FRAME`].
 const BATCH: usize = 65_536;
 /// The most one read gives.
-const FRAME: usize = 65_536 + NOTE;
+const FRAME: usize = 65_536 + offload::NOTE;
 /// Threads each way, at most. Past a few the reads and writes, one at a time, are the limit.
 const THREADS: usize = 4;
 /// While one socket is busy, the other is still looked at every so many batches.
@@ -341,12 +342,10 @@ impl Tunnel {
 
     /// From this host to the network.
     fn outward(&self) {
-        // frames as read, each with room to be sealed in; and the datagrams they become
-        let mut frames = vec![0u8; BATCH + HEADROOM + FRAME + TAILROOM];
-        let mut spare = vec![0u8; HEADROOM + FRAME + TAILROOM];
-        let mut out: Vec<u8> = Vec::new();
+        let mut frames = vec![0u8; BATCH + FRAME];
+        // their packets, and then the datagrams those become
+        let mut out = Cut::default();
         let mut read: Vec<(usize, usize)> = Vec::new();
-        let mut packets: Vec<(usize, usize)> = Vec::new();
         let mut sealing: Vec<(usize, SocketAddr, Sealing)> = Vec::new();
         let mut runs: Vec<Run> = Vec::new();
         let mut aside = Aside::default();
@@ -355,23 +354,18 @@ impl Tunnel {
             let mtu = self.mtu.load(Relaxed);
             for (at, len) in read.drain(..) {
                 // a frame the kernel got wrong is not one to send
-                let _ = split(&mut frames[at..], len, HEADROOM, TAILROOM, &mut spare, |room, len| {
-                    packets.push((out.len(), len));
-                    out.extend_from_slice(&[0; HEADROOM]);
-                    out.extend_from_slice(&room[HEADROOM..HEADROOM + len]);
-                    out.resize(out.len() + datagram_len(len, mtu) - HEADROOM - len, 0);
-                });
+                let _ = split(&mut frames[at..at + len], HEADROOM, |len| datagram_len(len, mtu) - HEADROOM - len, &mut out);
             }
             self.with(|d, now| {
-                for (at, len) in packets.drain(..) {
-                    if let Some((to, s)) = d.prepare_from_tunnel(&out[at + HEADROOM..at + HEADROOM + len], now, &mut aside) {
+                for (at, len) in out.packets.drain(..) {
+                    if let Some((to, s)) = d.prepare_from_tunnel(&out.bytes[at + HEADROOM..at + HEADROOM + len], now, &mut aside) {
                         sealing.push((at, to, s));
                     }
                 }
             });
             for (at, to, s) in sealing.drain(..) {
                 // it has no room only if the MTU changed under it
-                let Ok(len) = s.seal_in_place(&mut out[at..]) else { continue };
+                let Ok(len) = s.seal_in_place(&mut out.bytes[at..]) else { continue };
                 match runs.last_mut() {
                     // a shorter one ends its run
                     Some(r) if r.to == to && r.end == at && len <= r.each && (r.end - r.at) == r.each * r.count && r.count < MOST && at + len - r.at <= LONGEST => {
@@ -386,7 +380,7 @@ impl Tunnel {
                 aside.send(&sockets);
                 for r in runs.drain(..) {
                     // what the network will not take is lost, like any other datagram
-                    let _ = sockets.send(r.to, &out[r.at..r.end], r.each);
+                    let _ = sockets.send(r.to, &out.bytes[r.at..r.end], r.each);
                 }
             });
             out.clear();
@@ -398,12 +392,12 @@ impl Tunnel {
     fn take_frames(&self, mtu_checked: &mut Duration, frames: &mut [u8], read: &mut Vec<(usize, usize)>) -> Option<()> {
         let mut used = 0;
         loop {
-            let error = match self.tun.read(&mut frames[used + HEADROOM - NOTE..used + HEADROOM - NOTE + FRAME]) {
+            let error = match self.tun.read(&mut frames[used..used + FRAME]) {
                 Ok(0) => io::ErrorKind::WouldBlock.into(),
                 Ok(n) => {
                     read.push((used, n));
-                    used += HEADROOM + n + TAILROOM;
-                    if used <= BATCH && read.len() < MOST {
+                    used += n;
+                    if used < BATCH && read.len() < MOST {
                         continue;
                     }
                     break;
