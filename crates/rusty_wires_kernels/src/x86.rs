@@ -313,33 +313,81 @@ fn limbs(h: [u64; 3]) -> [u64; 5] {
     [h[0] & LIMB, (h[0] >> 26) & LIMB, (h[0] >> 52 | h[1] << 12) & LIMB, (h[1] >> 14) & LIMB, h[1] >> 40 | h[2] << 24]
 }
 
-/// A multiplier for four numbers at once: its limbs, and those from the second on times five.
-struct By {
-    r: [__m256i; 5],
-    five: [__m256i; 5],
+/// A number in limbs times itself. 2^130, which is five limbs, is 5.
+#[inline(always)]
+fn square([a, b, c, d, e]: [u64; 5]) -> [u64; 5] {
+    let d0 = a * a + 10 * (b * e + c * d);
+    let d1 = 2 * a * b + 10 * c * e + 5 * d * d + (d0 >> 26);
+    let d2 = 2 * a * c + b * b + 10 * d * e + (d1 >> 26);
+    let d3 = 2 * (a * d + b * c) + 5 * e * e + (d2 >> 26);
+    let d4 = 2 * (a * e + b * d) + c * c + (d3 >> 26);
+    let low = (d0 & LIMB) + 5 * (d4 >> 26);
+    [low & LIMB, (d1 & LIMB) + (low >> 26), d2 & LIMB, d3 & LIMB, d4 & LIMB]
 }
+
+/// A multiplier for four numbers at once: its limbs, then the same times five.
+#[repr(C)]
+struct By([__m256i; 10]);
 
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
 fn by(powers: [[u64; 5]; 4]) -> By {
-    let r: [__m256i; 5] = core::array::from_fn(|i| _mm256_set_epi64x(powers[3][i] as i64, powers[2][i] as i64, powers[1][i] as i64, powers[0][i] as i64));
-    let five = core::array::from_fn(|i| _mm256_add_epi32(r[i], _mm256_slli_epi32::<2>(r[i])));
-    By { r, five }
+    By(core::array::from_fn(|i| {
+        let of = |p: usize| (powers[p][i % 5] * if i < 5 { 1 } else { 5 }) as i64;
+        _mm256_set_epi64x(of(3), of(2), of(1), of(0))
+    }))
 }
 
-/// `h * by`, its limbs carried to a little over 26 bits.
+/// [`by`] with all four the same.
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn times(h: [__m256i; 5], by: &By) -> [__m256i; 5] {
-    let (r, s) = (&by.r, &by.five);
-    let m = |a: __m256i, b: __m256i| _mm256_mul_epu32(a, b);
-    let sum = |v: [__m256i; 5]| _mm256_add_epi64(_mm256_add_epi64(_mm256_add_epi64(v[0], v[1]), _mm256_add_epi64(v[2], v[3])), v[4]);
-    let d0 = sum([m(h[0], r[0]), m(h[1], s[4]), m(h[2], s[3]), m(h[3], s[2]), m(h[4], s[1])]);
-    let d1 = sum([m(h[0], r[1]), m(h[1], r[0]), m(h[2], s[4]), m(h[3], s[3]), m(h[4], s[2])]);
-    let d2 = sum([m(h[0], r[2]), m(h[1], r[1]), m(h[2], r[0]), m(h[3], s[4]), m(h[4], s[3])]);
-    let d3 = sum([m(h[0], r[3]), m(h[1], r[2]), m(h[2], r[1]), m(h[3], r[0]), m(h[4], s[4])]);
-    let d4 = sum([m(h[0], r[4]), m(h[1], r[3]), m(h[2], r[2]), m(h[3], r[1]), m(h[4], r[0])]);
-    carry([d0, d1, d2, d3, d4])
+fn same_by(power: [u64; 5]) -> By {
+    By(core::array::from_fn(|i| _mm256_set1_epi64x((power[i % 5] * if i < 5 { 1 } else { 5 }) as i64)))
+}
+
+/// The low halves of `a`'s four lanes times those of the multiplier's limb at byte `AT`, which is
+/// read by the multiplication itself. The compiler, left to itself, loads whatever is used twice into
+/// a register; there are ten of these and sixteen registers, so it then moves everything about.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn mul<const AT: usize>(a: __m256i, by: &By) -> __m256i {
+    const { assert!(AT % 32 == 0 && AT < size_of::<By>()) };
+    let product;
+    // SAFETY: reads the 32 bytes at `AT` in `by`, which holds them, and writes one register.
+    unsafe {
+        core::arch::asm!(
+            "vpmuludq {product}, {a}, ymmword ptr [{by} + {at}]",
+            product = lateout(ymm_reg) product,
+            a = in(ymm_reg) a,
+            by = in(reg) by,
+            at = const AT,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    product
+}
+
+/// `sum + h * by`, not carried: the limbs may reach 60 bits, so two products fit before one is.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn add_product(mut d: [__m256i; 5], h: [__m256i; 5], by: &By) -> [__m256i; 5] {
+    macro_rules! limb {
+        ($l:literal: $($i:literal $by:literal),*) => {
+            $(d[$i] = _mm256_add_epi64(d[$i], mul::<{ 32 * $by }>(h[$l], by));)*
+        };
+    }
+    limb!(0: 0 0, 1 1, 2 2, 3 3, 4 4);
+    limb!(1: 0 9, 1 0, 2 1, 3 2, 4 3);
+    limb!(2: 0 8, 1 9, 2 0, 3 1, 4 2);
+    limb!(3: 0 7, 1 8, 2 9, 3 0, 4 1);
+    limb!(4: 0 6, 1 7, 2 8, 3 9, 4 0);
+    d
+}
+
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn product(h: [__m256i; 5], by: &By) -> [__m256i; 5] {
+    add_product([_mm256_setzero_si256(); 5], h, by)
 }
 
 #[inline]
@@ -377,15 +425,20 @@ fn split(b: &[u8; 64]) -> [__m256i; 5] {
     ]
 }
 
-/// `h = h * by + block`, for each group of four.
+/// `h = h * r^4 + block`, for each group of four.
 ///
 /// Not inlined, so that the multiplier comes from memory: the compiler would follow how it was made,
 /// lose sight of its upper halves being zero, and multiply everything twice.
 #[inline(never)]
 #[target_feature(enable = "avx2,bmi2")]
-fn run(mut h: [__m256i; 5], by: &By, fours: &[[u8; 64]]) -> [__m256i; 5] {
-    for four in fours {
-        h = plus(times(h, by), split(four));
+fn run(mut h: [__m256i; 5], r4: &By, r8: &By, fours: &[[u8; 64]]) -> [__m256i; 5] {
+    let (twos, one) = fours.as_chunks::<2>();
+    for [x, y] in twos {
+        // (h * r^4 + x) * r^4 + y, with one carry for both products
+        h = plus(carry(add_product(product(h, r8), split(x), r4)), split(y));
+    }
+    for four in one {
+        h = plus(carry(product(h, r4)), split(four));
     }
     h
 }
@@ -405,13 +458,14 @@ fn absorb(mac: &mut Poly1305, fours: &[[u8; 64]]) {
     let r3 = mac.times_r(r2);
     let r4 = mac.times_r(r3);
     let (r1, r2, r3, r4) = (limbs(r1), limbs(r2), limbs(r3), limbs(r4));
+    let r8 = square(r4);
 
     // what came before goes with the first block
     let before = limbs(mac.h);
     let h = plus(split(head), core::array::from_fn(|i| _mm256_set_epi64x(0, 0, 0, before[i] as i64)));
-    let h = run(h, &by([r4; 4]), body);
+    let h = run(h, &same_by(r4), &same_by(r8), body);
     // each block by the power it is still short of
-    let h = times(h, core::hint::black_box(&by([r4, r2, r3, r1])));
+    let h = carry(product(h, &by([r4, r2, r3, r1])));
     let l: [u64; 5] = core::array::from_fn(|i| {
         let two = _mm_add_epi64(_mm256_castsi256_si128(h[i]), _mm256_extracti128_si256::<1>(h[i]));
         _mm_extract_epi64::<0>(two) as u64 + _mm_extract_epi64::<1>(two) as u64
