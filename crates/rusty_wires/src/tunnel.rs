@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
-use rusty_wires_engine::{Device, HEADROOM, MAX_PACKET, Now, Random, Sink, TAILROOM};
+use rusty_wires_engine::{Device, HEADROOM, Now, Random, Sink, TAILROOM};
 use rusty_wires_tun::offload::{Joiner, NOTE, split};
 use rusty_wires_tun::{Batch, Sockets, Tun, interface_exists, wait};
 
@@ -186,7 +186,7 @@ impl Tunnel {
             let mut wires = Wires { tun: &self.tun, sockets: &self.sockets, out: &mut self.output };
             if ready[0] {
                 for _ in 0..TURN {
-                    match self.tun.read(&mut buffer[HEADROOM - NOTE..HEADROOM + MAX_PACKET]) {
+                    match self.tun.read(&mut buffer[HEADROOM - NOTE..HEADROOM + 65_536]) {
                         Ok(0) => break,
                         Ok(n) => {
                             // a frame the kernel got wrong is not one to send
