@@ -152,10 +152,15 @@ fn eight(state: &[u32; 16], counter: u32, t: &Turns) -> [__m256i; 16] {
     let mut s: [__m256i; 16] = core::array::from_fn(|i| if i == 12 { counters } else { word(i) });
     macro_rules! four {
         ($(($a:literal $b:literal $c:literal $d:literal))*) => {
-            $(s[$a] = _mm256_add_epi32(s[$a], s[$b]); s[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[$d], s[$a]), t.by16);)*
-            $(s[$c] = _mm256_add_epi32(s[$c], s[$d]); s[$b] = rot12(_mm256_xor_si256(s[$b], s[$c]));)*
-            $(s[$a] = _mm256_add_epi32(s[$a], s[$b]); s[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[$d], s[$a]), t.by8);)*
-            $(s[$c] = _mm256_add_epi32(s[$c], s[$d]); s[$b] = rot7(_mm256_xor_si256(s[$b], s[$c]));)*
+            // one quarter round after another: side by side they would not fit the registers
+            $(s[$a] = _mm256_add_epi32(s[$a], s[$b]);
+            s[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[$d], s[$a]), t.by16);
+            s[$c] = _mm256_add_epi32(s[$c], s[$d]);
+            s[$b] = rot12(_mm256_xor_si256(s[$b], s[$c]));
+            s[$a] = _mm256_add_epi32(s[$a], s[$b]);
+            s[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[$d], s[$a]), t.by8);
+            s[$c] = _mm256_add_epi32(s[$c], s[$d]);
+            s[$b] = rot7(_mm256_xor_si256(s[$b], s[$c]));)*
         };
     }
     for _ in 0..10 {
@@ -217,55 +222,71 @@ fn rest(state: &[u32; 16], mut counter: u32, mut data: &mut [u8]) {
     }
 }
 
-/// The first pairs of blocks: the MAC's key, and what is left for the data.
+/// The first keystream of a message, as much as its length can use: the MAC's key is the first half
+/// block, and the data starts at the second block.
+macro_rules! with_first {
+    ($state:expr, $len:expr, $stream:ident => $then:expr) => {
+        match $len {
+            0..=64 => {
+                let s = pairs::<1>($state, 0);
+                let $stream = s.as_flattened();
+                $then
+            }
+            65..=192 => {
+                let s = pairs::<2>($state, 0);
+                let $stream = s.as_flattened();
+                $then
+            }
+            193..=320 => {
+                let s = pairs::<3>($state, 0);
+                let $stream = s.as_flattened();
+                $then
+            }
+            _ => {
+                let s = eight($state, 0, &turns());
+                let $stream = &s[..];
+                $then
+            }
+        }
+    };
+}
+
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn first<const N: usize>(state: &[u32; 16]) -> ([u8; 32], [[__m256i; 4]; N]) {
-    let stream = pairs::<N>(state, 0);
+fn mac_key(stream: &[__m256i]) -> [u8; 32] {
     let mut key = [0; 32];
-    store(&mut key, stream[0][0]);
-    (key, stream)
-}
-
-#[target_feature(enable = "avx2,bmi2")]
-pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
-    let key = if data.len() <= 64 { seal_first::<1>(state, data) } else { seal_first::<2>(state, data) };
-    tag(&key, aad, data)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,bmi2")]
-fn seal_first<const N: usize>(state: &[u32; 16], data: &mut [u8]) -> [u8; 32] {
-    let (key, stream) = first::<N>(state);
-    after_first::<N>(state, &stream, data);
+    store(&mut key, stream[0]);
     key
 }
 
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn after_first<const N: usize>(state: &[u32; 16], stream: &[[__m256i; 4]; N], data: &mut [u8]) {
-    let blocks = 2 * N - 1;
-    let (head, more) = data.split_at_mut(data.len().min(blocks * 64));
-    xor(head, &stream.as_flattened()[2..]);
+fn apply(state: &[u32; 16], stream: &[__m256i], data: &mut [u8]) {
+    let (head, more) = data.split_at_mut(data.len().min((stream.len() - 2) * 32));
+    xor(head, &stream[2..]);
     if !more.is_empty() {
-        rest(state, blocks as u32 + 1, more);
+        rest(state, (stream.len() / 2) as u32, more);
     }
+}
+
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
+    let key = with_first!(state, data.len(), stream => {
+        apply(state, stream, data);
+        mac_key(stream)
+    });
+    tag(&key, aad, data)
 }
 
 #[target_feature(enable = "avx2,bmi2")]
 pub(crate) fn open(state: &[u32; 16], aad: &[u8], data: &mut [u8], expected: &[u8; TAG]) -> bool {
-    if data.len() <= 64 { open_first::<1>(state, aad, data, expected) } else { open_first::<2>(state, aad, data, expected) }
-}
-
-#[inline]
-#[target_feature(enable = "avx2,bmi2")]
-fn open_first<const N: usize>(state: &[u32; 16], aad: &[u8], data: &mut [u8], expected: &[u8; TAG]) -> bool {
-    let (key, stream) = first::<N>(state);
-    let right = same(&tag(&key, aad, data), expected);
-    if right {
-        after_first::<N>(state, &stream, data);
-    }
-    right
+    with_first!(state, data.len(), stream => {
+        let right = same(&tag(&mac_key(stream), aad, data), expected);
+        if right {
+            apply(state, stream, data);
+        }
+        right
+    })
 }
 
 /// From how many bytes four blocks at once are worth their preparations.
