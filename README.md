@@ -2,9 +2,10 @@
 
 WireGuard in pure Rust: the protocol, a tunnel for Linux, and `wg`'s commands. No C in the build.
 
-> **Experimental. Do not protect anything with it yet.** It speaks the protocol byte for byte, but it
-> has not yet carried live traffic, and nobody outside has reviewed it. It is being validated as the
-> connection tool for the MATA WiFi ISP network, where neighbours' routers carry each other's internet.
+> **Experimental. Do not protect anything with it yet.** It carries live traffic to and from the Linux
+> kernel's WireGuard on one test machine, but has not run on a real network, and nobody outside has
+> reviewed it. It is being validated as the connection tool for the MATA WiFi ISP network, where
+> neighbours' routers carry each other's internet.
 
 ## Where it stands
 
@@ -14,15 +15,20 @@ WireGuard in pure Rust: the protocol, a tunnel for Linux, and `wg`'s commands. N
 | ChaCha20-Poly1305, X25519 and BLAKE2s for packets | `rusty_wires_kernels` | tested against RustCrypto, curve25519-dalek and the RFCs |
 | Peers, timers, key changes, roaming, load | `rusty_wires_engine` | tested in simulated time |
 | Configuration files and the control protocol | `rusty_wires_conf` | unit-tested |
-| The Linux interface and sockets | `rusty_wires_tun` | written, not yet run live |
-| The program `rusty-wires` | `rusty_wires` | written, not yet run live |
+| The Linux interface and sockets | `rusty_wires_tun` | live against the kernel's WireGuard, on x86-64 |
+| The program `rusty-wires` | `rusty_wires` | the same, set up by the real `wg` and `wg-quick` |
 | Post-quantum pre-shared keys | | planned; the API already makes a caller choose one |
 
 Byte-exact means 300 handshakes, 100 cookie exchanges and 3,000 packets, made by unmodified
 [wireguard-go](https://git.zx2c4.com/wireguard-go): every message comes out the same from both roles,
 and every one of theirs is read. It passes on x86-64, and on 64-bit Arm in an emulator. [How the corpus is made](https://github.com/Remade-With-Rust/rusty_wires/blob/main/oracle/wireguard-go/README.md).
 
-Next: a live tunnel to the Linux kernel's WireGuard, then speed on real routers.
+Live means two network namespaces on one machine, Linux 6.6, rusty_wires at one end and the kernel's
+WireGuard at the other, each starting first in turn: IPv4 and IPv6 inside and outside, with and without
+a pre-shared key, packets of every awkward size, 2% loss with delay and reordering, a changed address,
+a killed and restarted tunnel, and key changes under 200 Mbit/s of load.
+
+Next: real routers, and how fast it is there.
 [The plan](https://github.com/Remade-With-Rust/rusty_wires/blob/main/docs/PLAN.md).
 
 ## Speed
@@ -42,7 +48,7 @@ The protocol core alone: no interface, no sockets, one thread of an Intel i7-146
 | A handshake, both sides | 211 µs | 655 µs |
 
 Read differences of a few percent as ties: the machine was not idle, and the two programs average
-differently. This is not a tunnel's throughput, which has not been measured. To run ours:
+differently. This is not a tunnel's throughput, which we have yet to measure between two machines. To run ours:
 `cargo run --release -p rusty_wires_bench -- core`; the reference's is
 [speed_test.go](https://github.com/Remade-With-Rust/rusty_wires/blob/main/oracle/wireguard-go/speed_test.go).
 
@@ -57,6 +63,9 @@ rusty-wires wg0                      # in place of a userspace WireGuard
 rusty-wires wg show                  # what wg(8) does: show, set, setconf, genkey, genpsk, pubkey ...
 WG_QUICK_USERSPACE_IMPLEMENTATION=rusty-wires wg-quick up wg0
 ```
+
+`wg-quick` uses a program like this one only where the kernel's WireGuard module is missing. Where the
+module is loaded, it uses that and says nothing: start `rusty-wires wg0` and set it up with `wg` instead.
 
 As a library, start at `rusty_wires_engine`: it owns no socket, interface or clock. You give it packets
 and the time, and it says what to send.
