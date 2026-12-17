@@ -209,8 +209,67 @@ const TRAFFIC: [(&str, u32, &[(usize, usize)]); 6] = [
     ("crowded", 500, &[(0, 160), (1, 160)]),
 ];
 
+/// Sealing, opening and handshakes alone, for `oracle/wireguard-go/speed_test.go` to be set beside.
+fn core() {
+    use rusty_wires_engine::proto::{HEADER, INITIATION_LEN, Identity, Initiator, Psk, RESPONSE_LEN, Session, Timestamp, receive_initiation};
+    use std::hint::black_box;
+    const BATCH: usize = 64;
+    let secret = |b: u8| SecretKey::from_bytes([b; 32]);
+    let (a, b) = (Identity::new(secret(1)), Identity::new(secret(2)));
+    let (to_b, to_a) = (a.know(b.public()), b.know(a.public()));
+    let shake = || {
+        let (mut init, mut resp) = ([0; INITIATION_LEN], [0; RESPONSE_LEN]);
+        let hs = Initiator::start(&a, &to_b, &Psk::NONE, secret(3), 1, Timestamp::from_unix(1, 0), &mut init).expect("an initiation");
+        let keys = receive_initiation(&b, &init, |_| Some(&to_a)).and_then(|r| r.respond(&Psk::NONE, secret(4), 2, &mut resp)).expect("a response");
+        (Session::new(hs.finish(&resp).expect("keys")), Session::new(keys))
+    };
+    let best = |each: usize, mut f: Box<dyn FnMut() -> Duration + '_>| (0..60).map(|_| f()).min().unwrap_or_default().as_nanos() as f64 / each as f64;
+    for size in [0, 52, 160, 576, 1_420] {
+        let (mut x, mut y) = shake();
+        let mut m = vec![vec![0u8; HEADER + size + 31]; BATCH];
+        let mut len = 0;
+        let seal = best(BATCH * 64, Box::new(|| {
+            let t = Instant::now();
+            for _ in 0..64 {
+                for m in &mut m {
+                    len = x.seal_in_place(black_box(m), size, 1_420).expect("sealed");
+                }
+            }
+            t.elapsed()
+        }));
+        let mut room = vec![0u8; len];
+        let open = best(BATCH * 64, Box::new(|| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..64 {
+                for m in &mut m {
+                    x.seal_in_place(m, size, 1_420).expect("sealed");
+                }
+                let t = Instant::now();
+                for m in &m {
+                    room.copy_from_slice(&m[..len]);
+                    black_box(y.open(&mut room).expect("opened"));
+                }
+                spent += t.elapsed();
+            }
+            spent
+        }));
+        println!("ours seal/{size} {seal:.1} ns  open/{size} {open:.1} ns");
+    }
+    let hs = best(50, Box::new(|| {
+        let t = Instant::now();
+        for _ in 0..50 {
+            black_box(shake());
+        }
+        t.elapsed()
+    }));
+    println!("ours handshake {hs:.0} ns");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["core"] {
+        return core();
+    }
     let usage = || -> ! {
         eprintln!("usage: rusty_wires_bench count|census|check|clock <traffic> <rounds>");
         std::process::exit(2);

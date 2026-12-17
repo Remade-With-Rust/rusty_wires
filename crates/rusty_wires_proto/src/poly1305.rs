@@ -1,6 +1,9 @@
 //! Poly1305 (RFC 8439, section 2.5) in 64-bit arithmetic. RustCrypto's has vector code for x86
-//! alone and 32-bit arithmetic for everything else; a 64-bit CPU does a block here in five
+//! alone and 32-bit arithmetic for everything else; a 64-bit CPU does a block here in six
 //! multiplications instead of twenty-five. No branch and no table index depends on a secret.
+//!
+//! Tried and dropped, 2026-12-16 (i7-14650HX): poly1305 0.9.1's AVX2 code from 384 bytes up. A
+//! 1,420-byte seal went from 1.13 to 2.06 us.
 
 /// The sum so far is `h[0] + h[1]·2^64 + h[2]·2^128`, below 2^131 between blocks.
 pub(crate) struct Poly1305 {

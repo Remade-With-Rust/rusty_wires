@@ -80,6 +80,11 @@ pub(crate) fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
 
 /// Equal, in time that does not depend on where they differ.
 pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    if let (Ok(a), Ok(b)) = (<[u8; 16]>::try_from(a), <[u8; 16]>::try_from(b)) {
+        // every MAC here: one comparison, not sixteen
+        let differ = u128::from_ne_bytes(a) ^ u128::from_ne_bytes(b);
+        return (differ as u64 | (differ >> 64) as u64).ct_eq(&0).into();
+    }
     a.ct_eq(b).into()
 }
 
