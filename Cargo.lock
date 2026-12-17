@@ -251,6 +251,7 @@ name = "rusty_wires_bench"
 version = "0.1.0"
 dependencies = [
  "rusty_wires_engine",
+ "rusty_wires_tun",
 ]
 
 [[package]]

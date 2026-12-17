@@ -7,6 +7,7 @@
 //! rusty_wires_bench census <traffic> <rounds>   allocations and random draws per round
 //! rusty_wires_bench check  <traffic> <rounds>   a hash of every byte that came out
 //! rusty_wires_bench clock  <traffic> <rounds>   nanoseconds per round, the best of many
+//! rusty_wires_bench cut|join <rounds>           the interface's side, for callgrind too
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -15,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use rusty_wires_engine::proto::SecretKey;
-use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, Random, Sink, Update};
+use rusty_wires_engine::proto::datagram_len;
+use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, Random, Sink, TAILROOM, Update};
+use rusty_wires_tun::offload::{Joiner, NOTE, split};
 
 struct Counting;
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -265,8 +268,91 @@ fn core() {
     println!("ours handshake {hs:.0} ns");
 }
 
+/// What the interface's side costs: `cut` takes one frame of 46 packets apart as the tunnel does before
+/// sealing, `join` puts 4 flows' packets, taking turns, together again.
+fn interface(what: &str, rounds: u32) {
+    const DATA: usize = 1_368;
+    const PACKETS: usize = 46;
+    let frame = |flow: u8| {
+        let mut f = vec![0u8; NOTE + 52 + DATA * PACKETS];
+        (f[0], f[1]) = (1, 1);
+        for (at, v) in [(2, 52u16), (4, DATA as u16), (6, 20), (8, 16)] {
+            f[at..at + 2].copy_from_slice(&v.to_ne_bytes());
+        }
+        let p = &mut f[NOTE..];
+        for (i, b) in p.iter_mut().enumerate().skip(52) {
+            *b = (i * 31 + i / 256) as u8;
+        }
+        p[..24].copy_from_slice(&[0x45, 0, 0, 0, 0, 1, 0x40, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2, 0x1f, 0x90, 0xc0, flow]);
+        (p[32], p[33], p[34]) = (8 << 4, 0x10, 2);
+        p[40..52].copy_from_slice(&[1, 1, 8, 10, 0, 0, 0, 9, 0, 0, 0, 8]);
+        f
+    };
+    let mut cutter = Cutter::default();
+    if what == "cut" {
+        let f = frame(1);
+        for _ in 0..rounds {
+            cutter.cut(&f);
+        }
+        println!("{} packets", cutter.packets.len());
+        return;
+    }
+    let flows: Vec<Vec<Vec<u8>>> = (0..4)
+        .map(|i| {
+            cutter.cut(&frame(i));
+            cutter.packets.iter().map(|(at, len)| cutter.out[at + HEADROOM..at + HEADROOM + len].to_vec()).collect()
+        })
+        .collect();
+    let mut joiner = Joiner::default();
+    let mut frames = 0;
+    for _ in 0..rounds {
+        for i in 0..PACKETS / 4 {
+            for f in &flows {
+                joiner.push(&f[i]);
+            }
+        }
+        joiner.finish();
+        joiner.write(|f| frames += usize::from(std::hint::black_box(f).len() > 1_500));
+    }
+    println!("{} packets a round, {frames} joined frames", PACKETS / 4 * 4);
+}
+
+/// The way out, up to where a packet stands ready to be sealed.
+struct Cutter {
+    room: Vec<u8>,
+    spare: Vec<u8>,
+    out: Vec<u8>,
+    packets: Vec<(usize, usize)>,
+}
+
+impl Default for Cutter {
+    fn default() -> Self {
+        Self { room: vec![0; 70_000], spare: vec![0; 70_000], out: vec![], packets: vec![] }
+    }
+}
+
+impl Cutter {
+    fn cut(&mut self, frame: &[u8]) {
+        self.out.clear();
+        self.packets.clear();
+        // as if read from the interface
+        self.room[HEADROOM - NOTE..HEADROOM - NOTE + frame.len()].copy_from_slice(frame);
+        let (out, packets) = (&mut self.out, &mut self.packets);
+        split(&mut self.room, frame.len(), HEADROOM, TAILROOM, &mut self.spare, |room, len| {
+            packets.push((out.len(), len));
+            out.extend_from_slice(&[0; HEADROOM]);
+            out.extend_from_slice(&room[HEADROOM..HEADROOM + len]);
+            out.resize(out.len() + datagram_len(len, 1_420) - HEADROOM - len, 0);
+        })
+        .expect("a good frame");
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [what @ ("cut" | "join"), rounds] = args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        return interface(what, rounds.parse().expect("how many rounds"));
+    }
     if args == ["core"] {
         return core();
     }

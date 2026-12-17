@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 rusty_wires_engine.workspace = true
+rusty_wires_tun.workspace = true
 
 # the counting allocator is the one unsafe thing here
 [lints.rust]
