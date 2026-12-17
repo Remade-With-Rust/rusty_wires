@@ -18,7 +18,7 @@ between two of its own by default. No C in the build.
 | Configuration files and the control protocol | `rusty_wires_conf` | unit-tested |
 | The Linux interface and sockets | `rusty_wires_tun` | live against the kernel's WireGuard, on x86-64 and on two Arm routers |
 | The program `rusty-wires` | `rusty_wires` | the same, set up by the real `wg` and `wg-quick` |
-| Post-quantum keys, on by default | `rusty_wires_pq` | live between two rusty_wires, on x86-64 |
+| Post-quantum keys, on by default | `rusty_wires_pq` | live between two rusty_wires, on x86-64 and on two Arm routers |
 
 Byte-exact means 300 handshakes, 100 cookie exchanges and 3,000 packets, made by unmodified
 [wireguard-go](https://git.zx2c4.com/wireguard-go): every message comes out the same from both roles,
@@ -29,31 +29,38 @@ WireGuard at the other, each starting first in turn: IPv4 and IPv6 inside and ou
 a pre-shared key, packets of every awkward size, 2% loss with delay and reordering, a changed address,
 a killed and restarted tunnel, and key changes under 200 Mbit/s of load.
 
-Versions before 0.2.0 also ran on the two routers below, against the kernel's WireGuard and against
-themselves, up to five and a half minutes across two key changes.
+It also ran on the two routers below, against the kernel's WireGuard and against itself, up to five and a
+half minutes across two key changes.
 
-Next: 0.2.0 on those routers, and sending as fast as the kernel does.
+Next: sending several streams as fast as the kernel does, and traffic passed on for others.
 [The plan](https://github.com/Remade-With-Rust/rusty_wires/blob/main/docs/PLAN.md).
 
 ## Speed
 
 ### On two Wi-Fi routers
 
-Dual-core Arm Cortex-A53 (MT7981), Linux 6.12, over their own 5 GHz link, in Mbit/s. The processor is the limit.
-0.2.0 itself has not been measured there yet: these are 0.1.0, and a build between the two that has 0.2.0's
-threads but not its Arm code.
+Dual-core Arm Cortex-A53 (MT7981), Linux 6.12, over their own 5 GHz mesh link, in Mbit/s: four runs of 30 s each,
+all in one sitting on 17 December 2026. The sending router also makes the data, and its processor is the limit.
 
-| Both ends | One TCP stream | Four streams |
+| Sender and receiver | One TCP stream | Four streams |
 |---|---|---|
-| The kernel's WireGuard | 312-317 | 397-401 |
-| rusty_wires 0.1.0 | 319-326 | 272-281 |
-| Between 0.1.0 and 0.2.0 | 285-301 | 285-290 |
-| The same, receiving from the kernel's | 288-298 | 390-393 |
-| No tunnel (another run that day) | 396-463 | 571-635 |
+| The kernel's WireGuard at both ends | 317-321 | 402-405 |
+| rusty_wires at both ends | 313-328 | 315-317 |
+| The kernel's sending, rusty_wires receiving | 289-295 | 396-399 |
+| rusty_wires sending, the kernel's receiving | 290-305 | 310-317 |
 
-So four streams are received about as fast as the kernel receives them, and sending is behind. Ping with four
-streams running was 84-95 ms, against the kernel's 19. With a shorter queue on the interface, which 0.2.0 sets
-itself, it was 24-26 ms.
+**One stream is level with the kernel when both ends are ours, and four streams are received at its speed. Four
+streams are sent 21% slower.** The same build ran 330 seconds at 320 Mbit/s across two key changes.
+
+| With four streams running | rusty_wires | The kernel's WireGuard |
+|---|---|---|
+| Ping | 24-27 ms | 21-23 ms |
+
+It used 2.5 MB of memory. These are from the last build before post-quantum keys were added. With them, four streams
+ran at the same speed: 312-318 against 314-319, alternating. Agreeing on a key took each router 10 to 20 ms of
+processor time, and the first ping 45 ms.
+
+Not measured yet: traffic a router passes on for others, which is what they are for.
 
 ### What 0.2.0 changed
 
