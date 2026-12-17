@@ -1,104 +1,32 @@
-//! ChaCha20-Poly1305 (RFC 8439) for packets, which are short: the keystream is RustCrypto's, taken
-//! only in the whole batches its vector code makes, and the MAC is [`crate::poly1305`].
-//!
-//! The obvious composition makes a batch of keystream for the 32-byte MAC key and throws the rest
-//! away, then makes another for every block of the last partial batch. On a full packet that is
-//! three times the keystream the packet needs where a batch is eight blocks.
+//! ChaCha20-Poly1305 for a key used once, as each of a handshake's is. The work is
+//! [`rusty_wires_kernels`]'.
 
-use chacha20::cipher::{KeyIvInit, StreamCipher};
-use chacha20::{ChaCha20, Key};
+use rusty_wires_kernels::Key;
 
 use crate::Error;
-use crate::crypto::{TAG, same};
-use crate::poly1305::Poly1305;
-
-const BLOCK: usize = 64;
-/// How many bytes of keystream the vector code makes at once.
-const BATCH: usize = BLOCK
-    * if cfg!(target_arch = "aarch64") {
-        8
-    } else if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-        4
-    } else {
-        1
-    };
-
-/// The 96-bit nonce of a counter: four zero bytes, then the counter, little-endian.
-fn nonce(counter: u64) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[4..].copy_from_slice(&counter.to_le_bytes());
-    n
-}
-
-fn xor(data: &mut [u8], stream: &[u8]) {
-    for (d, s) in data.iter_mut().zip(stream) {
-        *d ^= s;
-    }
-}
-
-/// One message's cipher: its first batch of keystream is made, the rest is not.
-struct Cipher {
-    stream: ChaCha20,
-    first: [u8; BATCH],
-}
-
-impl Cipher {
-    /// The cipher, and the MAC keyed with the block of keystream the data does not use.
-    fn new(key: &[u8; 32], counter: u64) -> (Self, Poly1305) {
-        let mut stream = ChaCha20::new(<&Key>::from(key), &nonce(counter).into());
-        let mut first = [0; BATCH];
-        stream.write_keystream(&mut first);
-        let mut mac_key = [0; 32];
-        mac_key.copy_from_slice(&first[..32]);
-        (Self { stream, first }, Poly1305::new(&mac_key))
-    }
-
-    /// Encrypt or decrypt.
-    fn apply(mut self, data: &mut [u8]) {
-        let (head, rest) = data.split_at_mut(data.len().min(BATCH - BLOCK));
-        xor(head, &self.first[BLOCK..]);
-        let (batches, tail) = rest.split_at_mut(rest.len() - rest.len() % BATCH);
-        if !batches.is_empty() {
-            self.stream.apply_keystream(batches);
-        }
-        if !tail.is_empty() {
-            self.stream.write_keystream(&mut self.first);
-            xor(tail, &self.first);
-        }
-    }
-}
-
-/// RFC 8439, section 2.8: each part padded to whole blocks, then both lengths.
-fn tag(mut mac: Poly1305, aad: &[u8], sealed: &[u8]) -> [u8; TAG] {
-    mac.padded(aad);
-    mac.padded(sealed);
-    let mut lengths = [0; 16];
-    lengths[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
-    lengths[8..].copy_from_slice(&(sealed.len() as u64).to_le_bytes());
-    mac.padded(&lengths);
-    mac.finish()
-}
+use crate::crypto::TAG;
 
 /// Encrypt `data` in place; the tag.
 pub(crate) fn seal(key: &[u8; 32], counter: u64, aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
-    let (cipher, mac) = Cipher::new(key, counter);
-    cipher.apply(data);
-    tag(mac, aad, data)
+    Key::new(key).seal(counter, aad, data)
 }
 
-/// Decrypt `data` in place, if `expected` proves it. After an error `data` is as it came.
-pub(crate) fn open(key: &[u8; 32], counter: u64, aad: &[u8], data: &mut [u8], expected: &[u8; TAG]) -> Result<(), Error> {
-    let (cipher, mac) = Cipher::new(key, counter);
-    if !same(&tag(mac, aad, data), expected) {
-        return Err(Error::BadSeal);
-    }
-    cipher.apply(data);
-    Ok(())
+/// Decrypt `data` in place, if `tag` proves it. After an error `data` is as it came.
+pub(crate) fn open(key: &[u8; 32], counter: u64, aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> Result<(), Error> {
+    if Key::new(key).open(counter, aad, data, tag) { Ok(()) } else { Err(Error::BadSeal) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 96-bit nonce of a counter: four zero bytes, then the counter, little-endian.
+    fn nonce(counter: u64) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        n[4..].copy_from_slice(&counter.to_le_bytes());
+        n
+    }
+
     use chacha20poly1305::aead::{AeadInOut, KeyInit};
     use std::vec::Vec;
 

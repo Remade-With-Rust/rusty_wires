@@ -24,7 +24,6 @@ mod crypto;
 mod handshake;
 mod identity;
 mod message;
-mod poly1305;
 mod replay;
 mod session;
 

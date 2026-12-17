@@ -2,7 +2,8 @@
 
 use zeroize::Zeroizing;
 
-use crate::aead::{open, seal};
+use rusty_wires_kernels::Key;
+
 use crate::crypto::TAG;
 use crate::message::{index, put, take};
 use crate::{Error, ReplayWindow, TRANSPORT_OVERHEAD};
@@ -35,7 +36,10 @@ pub struct Keys {
 
 /// One session, both directions.
 pub struct Session {
-    keys: Keys,
+    send: Key,
+    recv: Key,
+    theirs: u32,
+    ours: u32,
     sent: u64,
     window: ReplayWindow,
 }
@@ -43,12 +47,12 @@ pub struct Session {
 impl Session {
     /// Start using a handshake's keys.
     pub fn new(keys: Keys) -> Self {
-        Self { keys, sent: 0, window: ReplayWindow::default() }
+        Self { send: Key::new(&keys.send), recv: Key::new(&keys.recv), theirs: keys.theirs, ours: keys.ours, sent: 0, window: ReplayWindow::default() }
     }
 
     /// The index the other side's messages name this session by.
     pub fn index(&self) -> u32 {
-        self.keys.ours
+        self.ours
     }
 
     /// Pretend that many messages were sealed (to reach any counter in a test).
@@ -81,11 +85,11 @@ impl Session {
         let out = out.get_mut(..len).ok_or(Error::ShortBuffer)?;
         let counter = self.sent;
         put(out, 0, &4u32.to_le_bytes());
-        put(out, 4, &self.keys.theirs.to_le_bytes());
+        put(out, 4, &self.theirs.to_le_bytes());
         put(out, 8, &counter.to_le_bytes());
         let (body, tag) = out[HEADER..].split_at_mut(padded);
         body[packet..].fill(0);
-        tag.copy_from_slice(&seal(&self.keys.send, counter, &[], body));
+        tag.copy_from_slice(&self.send.seal(counter, &[], body));
         self.sent += 1;
         Ok(len)
     }
@@ -96,7 +100,7 @@ impl Session {
         if crate::kind(message) != Some(crate::Kind::Transport) {
             return Err(Error::Malformed);
         }
-        if index(message, 4) != self.keys.ours {
+        if index(message, 4) != self.ours {
             return Err(Error::WrongIndex);
         }
         let counter = u64::from_le_bytes(take(message, 8));
@@ -109,7 +113,9 @@ impl Session {
         let end = message.len() - TAG;
         let tag = take(message, end);
         let body = &mut message[HEADER..end];
-        open(&self.keys.recv, counter, &[], body, &tag)?;
+        if !self.recv.open(counter, &[], body, &tag) {
+            return Err(Error::BadSeal);
+        }
         self.window.mark(counter);
         Ok(body)
     }

@@ -2,13 +2,23 @@
 //! alone and 32-bit arithmetic for everything else; a 64-bit CPU does a block here in six
 //! multiplications instead of twenty-five. No branch and no table index depends on a secret.
 //!
-//! Tried and dropped, 2026-12-16 (i7-14650HX): poly1305 0.9.1's AVX2 code from 384 bytes up. A
-//! 1,420-byte seal went from 1.13 to 2.06 us.
+//! Tried in place of our own vector code and dropped, 2026-12-16 (i7-14650HX): poly1305 0.9.1's AVX2
+//! code from 384 bytes up. A 1,420-byte seal went from 1.13 to 2.06 us.
+
+/// RFC 8439, section 2.8: each part padded to whole blocks, then both lengths.
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    let mut mac = Poly1305::new(key);
+    mac.padded(aad);
+    mac.padded(data);
+    mac.lengths(aad.len(), data.len());
+    mac.finish()
+}
 
 /// The sum so far is `h[0] + h[1]·2^64 + h[2]·2^128`, below 2^131 between blocks.
 pub(crate) struct Poly1305 {
-    r: [u64; 2],
-    h: [u64; 3],
+    pub r: [u64; 2],
+    pub h: [u64; 3],
     s: [u64; 2],
 }
 
@@ -42,6 +52,11 @@ impl Poly1305 {
         }
     }
 
+    /// The block that ends a message.
+    pub fn lengths(&mut self, aad: usize, data: usize) {
+        self.blocks(&[(aad as u128 | (data as u128) << 64).to_le_bytes()]);
+    }
+
     /// `h = (h + block + 2^128) · r mod 2^130 - 5`, for each.
     fn blocks(&mut self, blocks: &[[u8; 16]]) {
         let [r0, r1] = self.r;
@@ -66,6 +81,31 @@ impl Poly1305 {
             h2 = (d2 & 3) + u64::from(carry);
         }
         self.h = [h0, h1, h2];
+    }
+
+    /// `a * r`, reduced as far as between blocks.
+    #[cfg(target_arch = "x86_64")]
+    pub fn times_r(&self, a: [u64; 3]) -> [u64; 3] {
+        let [r0, r1] = self.r;
+        let s1 = r1 + (r1 >> 2);
+        let d0 = wide(a[0], r0) + wide(a[1], s1);
+        let d1 = wide(a[0], r1) + wide(a[1], r0) + u128::from(a[2] * s1) + (d0 >> 64);
+        let d2 = a[2] * r0 + (d1 >> 64) as u64;
+        let over = (d2 & !3) + (d2 >> 2);
+        let (low, carry) = (u128::from(d0 as u64) | u128::from(d1 as u64) << 64).overflowing_add(u128::from(over));
+        [low as u64, (low >> 64) as u64, (d2 & 3) + u64::from(carry)]
+    }
+
+    /// The sum, from five limbs of 26 bits that may each be some bits longer.
+    #[cfg(target_arch = "x86_64")]
+    pub fn set(&mut self, l: [u64; 5]) {
+        let low = u128::from(l[0]) + (u128::from(l[1]) << 26) + (u128::from(l[2]) << 52) + (u128::from(l[3]) << 78);
+        // the last limb starts at bit 104: 24 bits of it fit
+        let (sum, carry) = low.overflowing_add(u128::from(l[4] & 0xff_ffff) << 104);
+        let top = (l[4] >> 24) + u64::from(carry);
+        let over = (top & !3) + (top >> 2);
+        let (sum, carry) = sum.overflowing_add(u128::from(over));
+        self.h = [sum as u64, (sum >> 64) as u64, (top & 3) + u64::from(carry)];
     }
 
     pub fn finish(self) -> [u8; 16] {
