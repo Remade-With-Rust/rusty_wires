@@ -1,10 +1,10 @@
 //! The four functions the protocol is built of, over RustCrypto and dalek: BLAKE2s (hash, MAC,
-//! HMAC key derivation), X25519 and ChaCha20-Poly1305.
+//! HMAC key derivation), X25519, and ChaCha20-Poly1305 for cookies. Packets have [`crate::aead`].
 
 use blake2::digest::{Digest, KeyInit, Mac, consts::U16};
 use blake2::{Blake2s256, Blake2sMac};
 use chacha20poly1305::aead::AeadInOut;
-use chacha20poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
+use chacha20poly1305::XChaCha20Poly1305;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -111,27 +111,7 @@ pub(crate) fn kdf<const N: usize>(chain: &[u8; 32], input: &[u8]) -> [Zeroizing<
     out
 }
 
-/// The 96-bit nonce of a counter: four zero bytes, then the counter, little-endian.
-fn nonce(counter: u64) -> [u8; 12] {
-    let mut n = [0u8; 12];
-    n[4..].copy_from_slice(&counter.to_le_bytes());
-    n
-}
-
-/// Encrypt `data` in place; the tag.
-pub(crate) fn seal(key: &[u8; 32], counter: u64, aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG], Error> {
-    let c = ChaCha20Poly1305::new(&(*key).into());
-    let tag = c.encrypt_inout_detached(&nonce(counter).into(), aad, data.into()).map_err(|_| Error::BadSeal)?;
-    Ok(tag.into())
-}
-
-/// Decrypt `data` in place, if `tag` proves it. `data` is meaningless after an error.
-pub(crate) fn open(key: &[u8; 32], counter: u64, aad: &[u8], data: &mut [u8], tag: &[u8; TAG]) -> Result<(), Error> {
-    let c = ChaCha20Poly1305::new(&(*key).into());
-    c.decrypt_inout_detached(&nonce(counter).into(), aad, data.into(), &(*tag).into()).map_err(|_| Error::BadSeal)
-}
-
-/// [`seal`] with a random 192-bit nonce (cookies only).
+/// [`crate::aead::seal`] with a random 192-bit nonce (cookies only).
 pub(crate) fn xseal(key: &[u8; 32], nonce: &[u8; 24], aad: &[u8], data: &mut [u8]) -> Result<[u8; TAG], Error> {
     let c = XChaCha20Poly1305::new(&(*key).into());
     let tag = c.encrypt_inout_detached(&(*nonce).into(), aad, data.into()).map_err(|_| Error::BadSeal)?;
@@ -169,17 +149,5 @@ mod tests {
         assert_eq!(*a.agree(&b.public()).unwrap(), shared);
         assert_eq!(*b.agree(&a.public()).unwrap(), shared);
         assert_eq!(a.agree(&PublicKey([0; 32])).unwrap_err(), Error::WeakKey);
-    }
-
-    #[test]
-    fn a_seal_opens_only_with_everything_the_same() {
-        let key = [7; 32];
-        let mut d = *b"across the street";
-        let tag = seal(&key, 5, b"aad", &mut d).unwrap();
-        for (counter, aad) in [(6, &b"aad"[..]), (5, b"aae")] {
-            assert_eq!(open(&key, counter, aad, &mut d.clone(), &tag), Err(Error::BadSeal));
-        }
-        open(&key, 5, b"aad", &mut d, &tag).unwrap();
-        assert_eq!(&d, b"across the street");
     }
 }

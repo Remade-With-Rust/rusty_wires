@@ -2,7 +2,8 @@
 
 use zeroize::Zeroizing;
 
-use crate::crypto::{TAG, open, seal};
+use crate::aead::{open, seal};
+use crate::crypto::TAG;
 use crate::message::{index, put, take};
 use crate::{Error, ReplayWindow, TRANSPORT_OVERHEAD};
 
@@ -77,7 +78,7 @@ impl Session {
         let (body, tag) = out[HEADER..].split_at_mut(padded);
         body[..packet.len()].copy_from_slice(packet);
         body[packet.len()..].fill(0);
-        tag.copy_from_slice(&seal(&self.keys.send, counter, &[], body)?);
+        tag.copy_from_slice(&seal(&self.keys.send, counter, &[], body));
         self.sent += 1;
         Ok(len)
     }

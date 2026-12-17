@@ -17,12 +17,14 @@
 #[cfg(test)]
 extern crate std;
 
+mod aead;
 #[cfg(test)]
 mod corpus;
 mod crypto;
 mod handshake;
 mod identity;
 mod message;
+mod poly1305;
 mod replay;
 mod session;
 

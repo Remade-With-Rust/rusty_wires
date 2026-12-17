@@ -3,8 +3,9 @@
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::aead::{open, seal};
 use crate::identity::{Identity, Known, Name};
-use crate::crypto::{PublicKey, SecretKey, TAG, hash, kdf, mac, open, same, seal, xopen, xseal};
+use crate::crypto::{PublicKey, SecretKey, TAG, hash, kdf, mac, same, xopen, xseal};
 use crate::message::{index, put, take};
 use crate::{COOKIE_REPLY_LEN, Error, INITIATION_LEN, Keys, Kind, Psk, RESPONSE_LEN, kind};
 
@@ -71,13 +72,12 @@ impl Transcript {
         k
     }
     /// Encrypt `field` at `at`, its tag after it, and absorb both.
-    fn seal_field(&mut self, key: &[u8; 32], m: &mut [u8], at: usize, field: &[u8]) -> Result<(), Error> {
+    fn seal_field(&mut self, key: &[u8; 32], m: &mut [u8], at: usize, field: &[u8]) {
         put(m, at, field);
         let end = at + field.len();
-        let tag = seal(key, 0, &self.hash, &mut m[at..end])?;
+        let tag = seal(key, 0, &self.hash, &mut m[at..end]);
         put(m, end, &tag);
         self.absorb(&m[at..end + TAG]);
-        Ok(())
     }
     /// The reverse: `N` bytes out of the sealed field at `at`.
     fn open_field<const N: usize>(&mut self, key: &[u8; 32], m: &[u8], at: usize) -> Result<[u8; N], Error> {
@@ -122,9 +122,9 @@ impl Initiator {
         put(out, 8, &e.0);
         t.ephemeral(&e);
         let key = t.mix_key(&ephemeral.agree(&responder.name.public)?[..]);
-        t.seal_field(&key, out, 40, &identity.name.public.0)?;
+        t.seal_field(&key, out, 40, &identity.name.public.0);
         let key = t.mix_key(responder.shared()?);
-        t.seal_field(&key, out, 88, &now.0)?;
+        t.seal_field(&key, out, 88, &now.0);
         Ok(Self { state: t, ephemeral, identity: identity.clone(), index, psk: psk.clone() })
     }
 
@@ -197,7 +197,7 @@ impl Received {
         self.state.mix(&ephemeral.agree(&self.ephemeral)?[..]);
         self.state.mix(&ephemeral.agree(&self.peer)?[..]);
         let key = self.state.psk(psk);
-        self.state.seal_field(&key, out, 44, &[])?;
+        self.state.seal_field(&key, out, 44, &[]);
         let [recv, send] = self.state.split();
         Ok(Keys { send, recv, theirs: self.theirs, ours: index })
     }

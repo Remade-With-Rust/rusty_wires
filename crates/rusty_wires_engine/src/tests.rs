@@ -375,7 +375,7 @@ fn under_a_flood_a_sender_must_prove_its_address_and_a_real_peer_still_gets_in()
     let flood = |w: &mut World, round: u8| {
         for i in 0..1_000u32 {
             let mut m = [0; INITIATION_LEN];
-                        let mut eph = [round; 32];
+            let mut eph = [round; 32];
             eph[..4].copy_from_slice(&i.to_le_bytes());
             Initiator::start(&stranger, &to_us, &proto::Psk::NONE, SecretKey::from_bytes(eph), i, Timestamp::default(), &mut m).unwrap();
             seal_macs(&mut m, &to_us, &proto::CookieJar::default()).unwrap();
