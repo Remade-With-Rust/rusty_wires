@@ -284,6 +284,10 @@ impl<R: Random> Device<R> {
     /// Run `f` on a copy of `packet` with room to seal it.
     fn with_buffer(&mut self, packet: &[u8], f: impl FnOnce(&mut Self, &mut [u8], usize)) {
         let mut buffer = core::mem::take(&mut self.buffer);
+        if buffer.is_empty() {
+            // lent out further up: this is what waited, going out before a packet just given
+            buffer = vec![0; HEADROOM + MAX_PACKET + TAILROOM];
+        }
         if let Some(to) = buffer.get_mut(HEADROOM..HEADROOM + packet.len()) {
             to.copy_from_slice(packet);
             f(self, &mut buffer, packet.len());
