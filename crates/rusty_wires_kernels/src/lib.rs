@@ -2,8 +2,8 @@
 //! implementation loses at its ends (a batch of keystream for a 32-byte key, another for a few
 //! trailing bytes) is most of what there is to win here.
 //!
-//! The vector code is for x86-64 with AVX2 and BMI2. On 64-bit Arm the ChaCha20 is RustCrypto's, used
-//! in whole batches. Each kernel has a portable twin, which is the one the vector code is tested
+//! The vector code is for x86-64 with AVX2 and BMI2. On 64-bit Arm the ChaCha20 is in NEON and
+//! the rest portable. Each kernel has a portable twin, which is the one the vector code is tested
 //! against and what runs where there is none.
 //!
 //! **Experimental.** Tested against RustCrypto, curve25519-dalek, the RFCs' vectors and WireGuard's
@@ -18,7 +18,9 @@ extern crate std;
 mod blake2s;
 #[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 mod chacha;
-#[cfg(any(test, target_arch = "aarch64"))]
+#[cfg(all(target_arch = "aarch64", not(target_feature = "neon")))]
+compile_error!("64-bit Arm without NEON is not supported");
+#[cfg(target_arch = "aarch64")]
 mod neon;
 mod poly1305;
 mod x25519;
@@ -51,9 +53,8 @@ impl Key {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let (stream, mac_key) = neon::Stream::new(&state);
-            stream.apply(data);
-            poly1305::tag(&mac_key, aad, data)
+            // SAFETY: NEON, which is all this asks, is part of every such target we build for.
+            unsafe { neon::seal(&state, aad, data) }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -73,12 +74,8 @@ impl Key {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let (stream, mac_key) = neon::Stream::new(&state);
-            let right = same(&poly1305::tag(&mac_key, aad, data), tag);
-            if right {
-                stream.apply(data);
-            }
-            right
+            // SAFETY: as above.
+            unsafe { neon::open(&state, aad, data, tag) }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
