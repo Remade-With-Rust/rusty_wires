@@ -1,10 +1,11 @@
 # rusty_wires
 
-WireGuard in pure Rust: the protocol, a tunnel for Linux, and `wg`'s commands. No C in the build.
+WireGuard in pure Rust: the protocol, a tunnel for Linux, and `wg`'s commands, with post-quantum keys
+between two of its own by default. No C in the build.
 
-> **Experimental. Do not protect anything with it yet.** It carries live traffic to and from the Linux
-> kernel's WireGuard on one test machine, but has not run on a real network, and nobody outside has
-> reviewed it. It is being validated as the connection tool for the MATA WiFi ISP network, where
+> **Experimental. Do not protect anything with it yet.** It has carried live traffic to and from the
+> Linux kernel's WireGuard, on a test machine and between two routers, for minutes at a time. Nobody
+> outside has reviewed it. It is being validated as the connection tool for the MATA WiFi ISP network, where
 > neighbours' routers carry each other's internet.
 
 ## Where it stands
@@ -15,7 +16,7 @@ WireGuard in pure Rust: the protocol, a tunnel for Linux, and `wg`'s commands. N
 | ChaCha20-Poly1305, X25519 and BLAKE2s for packets | `rusty_wires_kernels` | tested against RustCrypto, curve25519-dalek and the RFCs |
 | Peers, timers, key changes, roaming, load | `rusty_wires_engine` | tested in simulated time |
 | Configuration files and the control protocol | `rusty_wires_conf` | unit-tested |
-| The Linux interface and sockets | `rusty_wires_tun` | live against the kernel's WireGuard, on x86-64 |
+| The Linux interface and sockets | `rusty_wires_tun` | live against the kernel's WireGuard, on x86-64 and on two Arm routers |
 | The program `rusty-wires` | `rusty_wires` | the same, set up by the real `wg` and `wg-quick` |
 | Post-quantum keys, on by default | `rusty_wires_pq` | live between two rusty_wires, on x86-64 |
 
@@ -28,12 +29,50 @@ WireGuard at the other, each starting first in turn: IPv4 and IPv6 inside and ou
 a pre-shared key, packets of every awkward size, 2% loss with delay and reordering, a changed address,
 a killed and restarted tunnel, and key changes under 200 Mbit/s of load.
 
-Next: real routers, and how fast it is there.
+Versions before 0.2.0 also ran on the two routers below, against the kernel's WireGuard and against
+themselves, up to five and a half minutes across two key changes.
+
+Next: 0.2.0 on those routers, and sending as fast as the kernel does.
 [The plan](https://github.com/Remade-With-Rust/rusty_wires/blob/main/docs/PLAN.md).
 
 ## Speed
 
-The protocol core alone: no interface, no sockets, one thread of an Intel i7-14650HX. Median times.
+### On two Wi-Fi routers
+
+Dual-core Arm Cortex-A53 (MT7981), Linux 6.12, over their own 5 GHz link, in Mbit/s. The processor is the limit.
+0.2.0 itself has not been measured there yet: these are 0.1.0, and a build between the two that has 0.2.0's
+threads but not its Arm code.
+
+| Both ends | One TCP stream | Four streams |
+|---|---|---|
+| The kernel's WireGuard | 312-317 | 397-401 |
+| rusty_wires 0.1.0 | 319-326 | 272-281 |
+| Between 0.1.0 and 0.2.0 | 285-301 | 285-290 |
+| The same, receiving from the kernel's | 288-298 | 390-393 |
+| No tunnel (another run that day) | 396-463 | 571-635 |
+
+So four streams are received about as fast as the kernel receives them, and sending is behind. Ping with four
+streams running was 84-95 ms, against the kernel's 19. With a shorter queue on the interface, which 0.2.0 sets
+itself, it was 24-26 ms.
+
+### What 0.2.0 changed
+
+| Instructions on 64-bit Arm | 0.1.0 | 0.2.0 |
+|---|---|---|
+| A 1,420-byte packet, encrypted and decrypted | 30,300 | 22,986 |
+| A 160-byte packet, encrypted and decrypted | 9,760 | 4,635 |
+
+- ChaCha20 and Poly1305 in our own NEON code. These are exact counts from an emulator, not times.
+- Every core encrypts and decrypts, and packets keep their order.
+- Connections whose packets are mixed are each handed to the system in large pieces.
+
+More threads are not always faster: on a 24-thread desktop, where encrypting is cheap, four streams between two
+rusty_wires went from about 5,300 to 3,700 Mbit/s with them. A later change made threads join only when work is
+waiting; full speed there has not been measured since.
+
+### The protocol core alone
+
+No interface, no sockets, one thread of an Intel i7-14650HX, measured on 0.1.0. Median times.
 
 | | rusty_wires | wireguard-go |
 |---|---|---|
@@ -48,12 +87,11 @@ The protocol core alone: no interface, no sockets, one thread of an Intel i7-146
 | A handshake, both sides | 211 µs | 655 µs |
 
 Read differences of a few percent as ties: the machine was not idle, and the two programs average
-differently. This is not a tunnel's throughput, which we have yet to measure between two machines. To run ours:
-`cargo run --release -p rusty_wires_bench -- core`; the reference's is
+differently. To run ours: `cargo run --release -p rusty_wires_bench -- core`; the reference's is
 [speed_test.go](https://github.com/Remade-With-Rust/rusty_wires/blob/main/oracle/wireguard-go/speed_test.go).
 
-The vector code needs an x86-64 processor with AVX2 and BMI2. On 64-bit Arm the cipher is RustCrypto's
-vector code and the rest is portable; our own Arm code is next. Elsewhere everything is portable and slower.
+The vector code needs an x86-64 processor with AVX2 and BMI2, or any 64-bit Arm. Elsewhere everything is
+portable and slower.
 
 ## Try it
 
