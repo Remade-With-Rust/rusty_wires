@@ -21,6 +21,8 @@ mod chacha;
 #[cfg(all(target_arch = "aarch64", not(target_feature = "neon")))]
 compile_error!("64-bit Arm without NEON is not supported");
 #[cfg(target_arch = "aarch64")]
+mod a53;
+#[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg_attr(all(target_arch = "aarch64", not(test)), allow(dead_code))]
 mod poly1305;

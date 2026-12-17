@@ -32,11 +32,11 @@ pub(crate) struct Poly1305 {
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub(crate) struct Running {
-    h: [u64; 3],
-    r: [u32; 4],
+    pub h: [u64; 3],
+    pub r: [u32; 4],
     /// Parts 1 to 3 times 5/4: the clamp leaves them multiples of four, so what they carry past 2^130
     /// comes back whole.
-    s: [u32; 3],
+    pub s: [u32; 3],
 }
 
 #[cfg(target_arch = "aarch64")]

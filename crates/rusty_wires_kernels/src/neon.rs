@@ -10,6 +10,7 @@
 #[allow(clippy::wildcard_imports)]
 use core::arch::aarch64::*;
 
+use crate::a53;
 use crate::poly1305::Poly1305;
 
 const BLOCK: usize = 64;
@@ -69,15 +70,17 @@ fn batch_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly1
         };
     }
     debug_assert!(groups.len() <= ROUNDS);
-    let mut sum = mac.running();
-    for group in groups {
-        quarters!((a0, b0, c0, d0), (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3));
-        for b in group {
-            sum.block(b);
+    if !groups.is_empty() {
+        let mut sum = mac.running();
+        let mut x = [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3];
+        match N {
+            2 => a53::beside_two(&mut x, rotate8, &mut sum, groups.as_flattened().as_chunks().0),
+            3 => a53::beside_three(&mut x, rotate8, &mut sum, groups.as_flattened().as_chunks().0),
+            _ => unreachable!("two or three"),
         }
-        quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
+        [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3] = x;
+        mac.resume(&sum);
     }
-    mac.resume(&sum);
     for _ in groups.len()..ROUNDS {
         quarters!((a0, b0, c0, d0), (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3));
         quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
