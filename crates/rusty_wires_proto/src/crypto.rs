@@ -83,30 +83,45 @@ pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// HMAC (RFC 2104) over BLAKE2s-256, whose block is 64 bytes.
-fn hmac(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
-    let mut inner = Zeroizing::new([0x36u8; 64]);
-    let mut outer = Zeroizing::new([0x5cu8; 64]);
-    for (i, k) in key.iter().enumerate() {
-        inner[i] ^= k;
-        outer[i] ^= k;
+/// HMAC (RFC 2104) over BLAKE2s-256, whose block is 64 bytes. The key is taken in once, however many
+/// messages follow.
+struct Hmac {
+    inner: Blake2s256,
+    outer: Blake2s256,
+}
+
+impl Hmac {
+    fn new(key: &[u8; 32]) -> Self {
+        let keyed = |pad: u8| {
+            let mut block = Zeroizing::new([pad; 64]);
+            for (b, k) in block.iter_mut().zip(key) {
+                *b ^= k;
+            }
+            let mut h = Blake2s256::new();
+            h.update(&block[..]);
+            h
+        };
+        Self { inner: keyed(0x36), outer: keyed(0x5c) }
     }
-    let mut h = Blake2s256::new();
-    h.update(&inner[..]);
-    for p in parts {
-        h.update(p);
+    fn of(&self, parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+        let mut h = self.inner.clone();
+        for p in parts {
+            h.update(p);
+        }
+        let first = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+        let mut h = self.outer.clone();
+        h.update(&first[..]);
+        Zeroizing::new(h.finalize().into())
     }
-    let first = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
-    Zeroizing::new(hash(&[&outer[..], &first[..]]))
 }
 
 /// The protocol's `KDF_n`: `N` keys from a chaining key and an input.
 pub(crate) fn kdf<const N: usize>(chain: &[u8; 32], input: &[u8]) -> [Zeroizing<[u8; 32]>; N] {
-    let root = hmac(chain, &[input]);
+    let root = Hmac::new(&Hmac::new(chain).of(&[input]));
     let mut out = core::array::from_fn(|_| Zeroizing::new([0u8; 32]));
     for i in 0..N {
         let count = [i as u8 + 1];
-        out[i] = if i == 0 { hmac(&root, &[&count]) } else { hmac(&root, &[&out[i - 1][..], &count]) };
+        out[i] = if i == 0 { root.of(&[&count]) } else { root.of(&[&out[i - 1][..], &count]) };
     }
     out
 }
