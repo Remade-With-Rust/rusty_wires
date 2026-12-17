@@ -486,3 +486,54 @@ pub(crate) fn x25519(key: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
 pub(crate) fn x25519_two(a: (&[u8; 32], &[u8; 32]), b: (&[u8; 32], &[u8; 32])) -> [[u8; 32]; 2] {
     crate::x25519::x25519_two(a, b)
 }
+
+/// [`crate::blake2s::compress`], a row of the state to a register.
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) fn blake2s(h: &mut [u32; 8], block: &[u8; 64], count: u64, end: u32) {
+    use crate::blake2s::{IV, ORDER};
+    let row = |w: [u32; 4]| _mm_set_epi32(w[3] as i32, w[2] as i32, w[1] as i32, w[0] as i32);
+    let (words, _) = block.as_chunks::<4>();
+    // the words a round wants, each read where it is
+    macro_rules! pick {
+        ($r:literal: $($i:literal)*) => {
+            row([$(u32::from_le_bytes(words[const { ORDER[$r][$i] }])),*])
+        };
+    }
+    let (h0, h1) = (row([h[0], h[1], h[2], h[3]]), row([h[4], h[5], h[6], h[7]]));
+    let (mut a, mut b, mut c) = (h0, h1, row([IV[0], IV[1], IV[2], IV[3]]));
+    let mut d = _mm_xor_si128(row([IV[4], IV[5], IV[6], IV[7]]), row([count as u32, (count >> 32) as u32, end, 0]));
+    let by16 = _mm_set_epi8(13, 12, 15, 14, 9, 8, 11, 10, 5, 4, 7, 6, 1, 0, 3, 2);
+    let by8 = _mm_set_epi8(12, 15, 14, 13, 8, 11, 10, 9, 4, 7, 6, 5, 0, 3, 2, 1);
+    macro_rules! half {
+        ($m:expr, $turn:expr, $right:literal, $left:literal) => {
+            a = _mm_add_epi32(_mm_add_epi32(a, $m), b);
+            d = _mm_shuffle_epi8(_mm_xor_si128(d, a), $turn);
+            c = _mm_add_epi32(c, d);
+            let t = _mm_xor_si128(b, c);
+            b = _mm_or_si128(_mm_srli_epi32::<$right>(t), _mm_slli_epi32::<$left>(t));
+        };
+    }
+    macro_rules! rounds {
+        ($($r:literal)*) => {
+            $(
+                half!(pick!($r: 0 2 4 6), by16, 12, 20);
+                half!(pick!($r: 1 3 5 7), by8, 7, 25);
+                b = _mm_shuffle_epi32::<0b00_11_10_01>(b);
+                c = _mm_shuffle_epi32::<0b01_00_11_10>(c);
+                d = _mm_shuffle_epi32::<0b10_01_00_11>(d);
+                half!(pick!($r: 8 10 12 14), by16, 12, 20);
+                half!(pick!($r: 9 11 13 15), by8, 7, 25);
+                b = _mm_shuffle_epi32::<0b10_01_00_11>(b);
+                c = _mm_shuffle_epi32::<0b01_00_11_10>(c);
+                d = _mm_shuffle_epi32::<0b00_11_10_01>(d);
+            )*
+        };
+    }
+    rounds!(0 1 2 3 4 5 6 7 8 9);
+    let halves = [_mm_xor_si128(h0, _mm_xor_si128(a, c)), _mm_xor_si128(h1, _mm_xor_si128(b, d))];
+    // SAFETY: two registers of 16 bytes into the 32 of `h`; the instruction asks for no alignment.
+    unsafe {
+        _mm_storeu_si128(h.as_mut_ptr().cast(), halves[0]);
+        _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), halves[1]);
+    }
+}

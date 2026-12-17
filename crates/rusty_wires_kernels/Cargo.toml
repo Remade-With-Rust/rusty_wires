@@ -14,6 +14,7 @@ zeroize = { version = "1.9.2", default-features = false, features = ["derive"] }
 cpufeatures = "0.3.2"
 
 [dev-dependencies]
+blake2 = { version = "0.11.0", default-features = false }
 curve25519-dalek = { version = "5.1.0", default-features = false }
 
 # The workspace forbids unsafe code; vector instructions need a little, and it is all here.

@@ -11,11 +11,14 @@
 #[cfg(test)]
 extern crate std;
 
+mod blake2s;
 mod chacha;
 mod poly1305;
 mod x25519;
 #[cfg(target_arch = "x86_64")]
 mod x86;
+
+pub use blake2s::Blake2s;
 
 /// A tag's length.
 pub const TAG: usize = 16;

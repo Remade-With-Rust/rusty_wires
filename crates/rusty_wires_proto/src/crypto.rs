@@ -1,9 +1,8 @@
 //! The four functions the protocol is built of, over RustCrypto and dalek: BLAKE2s (hash, MAC,
 //! HMAC key derivation), X25519, and ChaCha20-Poly1305 for cookies. Packets have [`crate::aead`].
 
-use blake2::digest::{Digest, KeyInit, Mac, consts::U16};
-use blake2::{Blake2s256, Blake2sMac};
-use chacha20poly1305::aead::AeadInOut;
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use rusty_wires_kernels::Blake2s;
 use chacha20poly1305::XChaCha20Poly1305;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -69,21 +68,22 @@ impl core::fmt::Debug for PublicKey {
 
 /// BLAKE2s-256 over the parts, one after another.
 pub(crate) fn hash(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Blake2s256::new();
+    let mut h = Blake2s::new(32);
     for p in parts {
         h.update(p);
     }
-    h.finalize().into()
+    h.finish()
 }
 
 /// Keyed BLAKE2s with a 16-byte output.
 pub(crate) fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 16] {
-    // only ever called with 16- and 32-byte keys, which BLAKE2s takes
-    let Ok(mut m) = <Blake2sMac<U16> as KeyInit>::new_from_slice(key) else { return [0; 16] };
+    let mut m = Blake2s::keyed(16, key);
     for p in parts {
         m.update(p);
     }
-    m.finalize().into_bytes().into()
+    let mut out = [0; 16];
+    out.copy_from_slice(&m.finish()[..16]);
+    out
 }
 
 /// Equal, in time that does not depend on where they differ.
@@ -99,8 +99,8 @@ pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
 /// HMAC (RFC 2104) over BLAKE2s-256, whose block is 64 bytes. The key is taken in once, however many
 /// messages follow.
 struct Hmac {
-    inner: Blake2s256,
-    outer: Blake2s256,
+    inner: Blake2s,
+    outer: Blake2s,
 }
 
 impl Hmac {
@@ -110,7 +110,7 @@ impl Hmac {
             for (b, k) in block.iter_mut().zip(key) {
                 *b ^= k;
             }
-            let mut h = Blake2s256::new();
+            let mut h = Blake2s::new(32);
             h.update(&block[..]);
             h
         };
@@ -121,10 +121,10 @@ impl Hmac {
         for p in parts {
             h.update(p);
         }
-        let first = Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+        let first = Zeroizing::new(h.finish());
         let mut h = self.outer.clone();
         h.update(&first[..]);
-        Zeroizing::new(h.finalize().into())
+        Zeroizing::new(h.finish())
     }
 }
 

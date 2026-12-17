@@ -272,6 +272,7 @@ dependencies = [
 name = "rusty_wires_kernels"
 version = "0.0.1"
 dependencies = [
+ "blake2",
  "cpufeatures",
  "curve25519-dalek",
  "zeroize",
@@ -281,7 +282,6 @@ dependencies = [
 name = "rusty_wires_proto"
 version = "0.0.1"
 dependencies = [
- "blake2",
  "chacha20poly1305",
  "rusty_wires_kernels",
  "subtle",
