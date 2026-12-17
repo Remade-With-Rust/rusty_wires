@@ -110,9 +110,7 @@ impl Session {
         let tag = take(message, end);
         let body = &mut message[HEADER..end];
         open(&self.keys.recv, counter, &[], body, &tag)?;
-        if !self.window.take(counter) {
-            return Err(Error::Replayed);
-        }
+        self.window.mark(counter);
         Ok(body)
     }
 }

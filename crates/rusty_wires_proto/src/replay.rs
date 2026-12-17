@@ -38,9 +38,15 @@ impl ReplayWindow {
     /// Take `counter`: `true` if it was new. Only ever called for a packet that authenticated, so
     /// a forged one cannot move the window.
     pub fn take(&mut self, counter: u64) -> bool {
-        if counter == u64::MAX || !self.is_new(counter) {
-            return false;
+        let new = counter != u64::MAX && self.is_new(counter);
+        if new {
+            self.mark(counter);
         }
+        new
+    }
+
+    /// Take a counter that [`Self::is_new`] and is not the last there is.
+    pub(crate) fn mark(&mut self, counter: u64) {
         if counter >= self.next {
             // clear the words the window moves onto
             let newest = if self.next == 0 { 0 } else { (self.next - 1) / BITS };
@@ -52,7 +58,6 @@ impl ReplayWindow {
         }
         let (word, bit) = Self::place(counter);
         self.seen[word] |= bit;
-        true
     }
 
     fn place(counter: u64) -> (usize, u64) {
