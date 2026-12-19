@@ -37,24 +37,31 @@ fn words(w: &[u32; 4]) -> uint32x4_t {
     unsafe { vld1q_u32(w.as_ptr()) }
 }
 
-/// The keystream of four blocks, in order, from block `counter` on.
+/// The state's word `i` for four blocks from block `counter` on.
 #[inline]
 #[target_feature(enable = "neon")]
-fn batch(state: &[u32; 16], counter: u32) -> [uint8x16_t; BATCH / 16] {
-    batch_beside::<0>(state, counter, &mut Poly1305::new(&[0; 32]), &[])
+fn word(state: &[u32; 16], counter: u32, i: usize) -> uint32x4_t {
+    if i == 12 { vaddq_u32(vdupq_n_u32(counter), words(&[0, 1, 2, 3])) } else { vdupq_n_u32(state[i]) }
 }
 
-/// [`batch`], and beside it the MAC of `groups`, at most [`ROUNDS`] of them: one with each double round.
+/// Encrypt or decrypt four blocks with the keystream from block `counter` on.
+#[target_feature(enable = "neon")]
+fn batch(state: &[u32; 16], counter: u32, blocks: [&mut [u8; BLOCK]; BLOCKS]) {
+    let x = rounds_beside::<0>(state, counter, &mut Poly1305::new(&[0; 32]), &[]);
+    onto(state, counter, x, blocks);
+}
+
+/// The cipher's rounds for four blocks, what [`onto`] wants, and beside them the MAC of `groups`, at most
+/// [`ROUNDS`] of them: one with each double round.
 ///
 /// A small Arm core takes one vector instruction a cycle and can take an integer one with it. The cipher is
 /// all vector and the MAC all integer, so in one loop body they cost little more than the cipher alone.
 /// One after the other, the MAC was a third of a full packet's time on a Cortex-A53.
 #[inline]
 #[target_feature(enable = "neon")]
-fn batch_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly1305, groups: &[[[u8; 16]; N]]) -> [uint8x16_t; BATCH / 16] {
+fn rounds_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly1305, groups: &[[[u8; 16]; N]]) -> [uint32x4_t; 16] {
     let rotate8 = load(&[3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14]);
-    let first = |i: usize| if i == 12 { vaddq_u32(vdupq_n_u32(counter), words(&[0, 1, 2, 3])) } else { vdupq_n_u32(state[i]) };
-    let [mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3, mut c0, mut c1, mut c2, mut c3, mut d0, mut d1, mut d2, mut d3]: [uint32x4_t; 16] = core::array::from_fn(first);
+    let [mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3, mut c0, mut c1, mut c2, mut c3, mut d0, mut d1, mut d2, mut d3]: [uint32x4_t; 16] = core::array::from_fn(|i| word(state, counter, i));
 
     // four quarter rounds at once; a step of all four before the next keeps every unit fed
     macro_rules! quarters {
@@ -86,29 +93,59 @@ fn batch_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly1
         quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
     }
 
-    // a word of each block becomes four words of one
-    let turn = |row: usize, x: [uint32x4_t; 4]| {
-        let x: [uint32x4_t; 4] = core::array::from_fn(|i| vaddq_u32(x[i], first(4 * row + i)));
-        let pair = |a, b| (vreinterpretq_u64_u32(vtrn1q_u32(a, b)), vreinterpretq_u64_u32(vtrn2q_u32(a, b)));
-        let ((p, q), (r, s)) = (pair(x[0], x[1]), pair(x[2], x[3]));
-        [vtrn1q_u64(p, r), vtrn1q_u64(q, s), vtrn2q_u64(p, r), vtrn2q_u64(q, s)].map(|v| vreinterpretq_u8_u32(vreinterpretq_u32_u64(v)))
-    };
-    let rows = [turn(0, [a0, a1, a2, a3]), turn(1, [b0, b1, b2, b3]), turn(2, [c0, c1, c2, c3]), turn(3, [d0, d1, d2, d3])];
-    core::array::from_fn(|i| rows[i % 4][i / 4])
+    [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3]
 }
 
+/// The end of four blocks whose rounds gave `x`: encrypt or decrypt `blocks`.
+///
+/// A word of each block becomes four words of one, which go straight onto the data: a row of the state is
+/// done with before the next is begun, so that all of it fits the registers.
+#[inline]
 #[target_feature(enable = "neon")]
-fn xor(data: &mut [u8], stream: &[uint8x16_t]) {
-    let (parts, last) = data.as_chunks_mut::<16>();
-    for (d, s) in parts.iter_mut().zip(stream) {
-        store(d, veorq_u8(load(d), *s));
+fn onto(state: &[u32; 16], counter: u32, x: [uint32x4_t; 16], blocks: [&mut [u8; BLOCK]; BLOCKS]) {
+    let [p0, p1, p2, p3] = blocks.map(|b| b.as_chunks_mut::<16>().0);
+    for row in 0..4 {
+        let x: [uint32x4_t; 4] = core::array::from_fn(|i| vaddq_u32(x[4 * row + i], word(state, counter, 4 * row + i)));
+        let pair = |a, b| (vreinterpretq_u64_u32(vtrn1q_u32(a, b)), vreinterpretq_u64_u32(vtrn2q_u32(a, b)));
+        let ((p, q), (r, s)) = (pair(x[0], x[1]), pair(x[2], x[3]));
+        let put = |d: &mut [u8; 16], v: uint64x2_t| store(d, veorq_u8(load(d), vreinterpretq_u8_u64(v)));
+        put(&mut p0[row], vtrn1q_u64(p, r));
+        put(&mut p1[row], vtrn1q_u64(q, s));
+        put(&mut p2[row], vtrn2q_u64(p, r));
+        put(&mut p3[row], vtrn2q_u64(q, s));
     }
-    if !last.is_empty() {
-        let mut b = [0; 16];
-        b[..last.len()].copy_from_slice(last);
-        let s = veorq_u8(load(&b), stream[parts.len()]);
-        store(&mut b, s);
-        last.copy_from_slice(&b[..last.len()]);
+}
+
+/// [`onto`] for `data`, a batch or a message's shorter end.
+#[inline]
+#[target_feature(enable = "neon")]
+fn onto_next(state: &[u32; 16], counter: u32, x: [uint32x4_t; 16], data: &mut [u8]) {
+    let mut short;
+    // one call of `onto` for both, so that it is done here and `x` stays in its registers
+    let (blocks, left): (&mut [[u8; BLOCK]; BLOCKS], &mut [u8]) = if data.len() < BATCH {
+        short = [[0; BLOCK]; BLOCKS];
+        (&mut short, data)
+    } else {
+        let Some((blocks, left)) = data.as_chunks_mut().0.split_first_chunk_mut() else { unreachable!() };
+        (blocks, left.as_flattened_mut())
+    };
+    onto(state, counter, x, blocks.each_mut());
+    if !left.is_empty() {
+        unlock(left, blocks.as_flattened());
+    }
+}
+
+/// Encrypt or decrypt `data` with as much of `stream`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn unlock(data: &mut [u8], stream: &[u8]) {
+    let (parts, last) = data.as_chunks_mut::<16>();
+    let (streams, _) = stream.as_chunks::<16>();
+    for (d, s) in parts.iter_mut().zip(streams) {
+        store(d, veorq_u8(load(d), load(s)));
+    }
+    for (d, s) in last.iter_mut().zip(&stream[16 * parts.len()..]) {
+        *d ^= s;
     }
 }
 
@@ -258,60 +295,66 @@ pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; 16] {
     mac.finish()
 }
 
-/// One message's keystream: its first batch is made, the rest is not.
-struct Stream<'a> {
-    state: &'a [u32; 16],
-    first: [uint8x16_t; BATCH / 16],
+/// What a message's first batch gives beside the MAC's key: three blocks.
+const HEAD: usize = BATCH - BLOCK;
+
+/// The MAC's key, from a state whose block counter is zero; `head` is encrypted or decrypted with the
+/// three blocks after it.
+#[target_feature(enable = "neon")]
+fn start(state: &[u32; 16], head: &mut [[u8; BLOCK]; BLOCKS - 1]) -> [u8; 32] {
+    debug_assert_eq!(state[12], 0);
+    let mut key = [0; BLOCK];
+    let [a, b, c] = head;
+    batch(state, 0, [&mut key, a, b, c]);
+    core::array::from_fn(|i| key[i])
 }
 
-impl<'a> Stream<'a> {
-    /// From a state whose block counter is zero, and the MAC's key.
-    #[target_feature(enable = "neon")]
-    fn new(state: &'a [u32; 16]) -> (Self, [u8; 32]) {
-        debug_assert_eq!(state[12], 0);
-        let first = batch(state, 0);
-        let mut key = [0; 32];
-        for (k, s) in key.as_chunks_mut::<16>().0.iter_mut().zip(first) {
-            store(k, s);
-        }
-        (Self { state, first }, key)
+/// Encrypt or decrypt the first [`HEAD`] bytes of `data`, or all of it if it is shorter; the MAC's key.
+#[inline]
+#[target_feature(enable = "neon")]
+fn begin(state: &[u32; 16], data: &mut [u8]) -> [u8; 32] {
+    if let Some(head) = data.as_chunks_mut().0.first_chunk_mut() {
+        return start(state, head);
     }
-
-    /// Encrypt or decrypt `data` with the blocks after the first.
-    #[target_feature(enable = "neon")]
-    fn apply(self, data: &mut [u8]) {
-        let (head, rest) = data.split_at_mut(data.len().min(BATCH - BLOCK));
-        xor(head, &self.first[BLOCK / 16..]);
-        for (i, part) in rest.chunks_mut(BATCH).enumerate() {
-            xor(part, &batch(self.state, ((i + 1) * BLOCKS) as u32));
-        }
-    }
+    let mut head = [[0; BLOCK]; BLOCKS - 1];
+    let key = start(state, &mut head);
+    unlock(data, head.as_flattened());
+    key
 }
 
-/// From this length on the two are done beside each other. Below it there is no batch to do it beside.
-const LONG: usize = BATCH - BLOCK + 1;
+/// Encrypt or decrypt all of `data`; the MAC's key.
+#[target_feature(enable = "neon")]
+fn apply(state: &[u32; 16], data: &mut [u8]) -> [u8; 32] {
+    let key = begin(state, data);
+    if let Some((_, rest)) = data.split_at_mut_checked(HEAD) {
+        for (part, i) in rest.chunks_mut(BATCH).zip(1..) {
+            let counter = i * BLOCKS as u32;
+            let x = rounds_beside::<0>(state, counter, &mut Poly1305::new(&[0; 32]), &[]);
+            onto_next(state, counter, x, part);
+        }
+    }
+    key
+}
 
 /// [`crate::Key::seal`], from its state.
 #[target_feature(enable = "neon")]
 pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-    let (stream, mac_key) = Stream::new(state);
-    if data.len() < LONG {
-        stream.apply(data);
-        return tag(&mac_key, aad, data);
+    // up to here there is no second batch to do the MAC beside
+    if data.len() <= HEAD {
+        let key = begin(state, data);
+        return tag(&key, aad, data);
     }
-    let mut mac = Poly1305::new(&mac_key);
+    let mut mac = Poly1305::new(&begin(state, data));
     mac.padded(aad);
     // what is encrypted is authenticated beside the next batch: the MAC is always one behind
-    let mut sealed = BATCH - BLOCK;
-    let mut done = 0;
-    xor(&mut data[..sealed], &stream.first[BLOCK / 16..]);
+    let (mut sealed, mut done) = (HEAD, 0);
     let mut counter = BLOCKS as u32;
     while sealed < data.len() {
         let (pairs, _) = data[done..sealed].as_chunks::<16>().0.as_chunks::<2>();
-        let next = batch_beside(state, counter, &mut mac, pairs);
+        let x = rounds_beside(state, counter, &mut mac, pairs);
         done += 32 * pairs.len();
         let end = data.len().min(sealed + BATCH);
-        xor(&mut data[sealed..end], &next);
+        onto_next(state, counter, x, &mut data[sealed..end]);
         sealed = end;
         counter += BLOCKS as u32;
     }
@@ -323,50 +366,53 @@ pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
 /// [`crate::Key::open`], from its state.
 #[target_feature(enable = "neon")]
 pub(crate) fn open(state: &[u32; 16], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
-    let (stream, mac_key) = Stream::new(state);
-    if data.len() < LONG {
-        let right = crate::same(&self::tag(&mac_key, aad, data), tag);
+    // the first batch's keystream waits: nothing is decrypted before the MAC has read it
+    let mut head = [[0; BLOCK]; BLOCKS - 1];
+    let mut mac = Poly1305::new(&start(state, &mut head));
+    mac.padded(aad);
+    if data.len() <= HEAD {
+        let ahead = mac_blocks(&mut mac, data);
+        mac.padded(&data[ahead..]);
+        mac.lengths(aad.len(), data.len());
+        let right = crate::same(&mac.finish(), tag);
         if right {
-            stream.apply(data);
+            unlock(data, head.as_flattened());
         }
         return right;
     }
-    let mut mac = Poly1305::new(&mac_key);
-    mac.padded(aad);
-    // here the MAC goes first, three blocks a double round, so that it stays ahead of the decryption
-    let (mut opened, mut done) = (0, 0);
-    let mut ready = stream.first;
-    let mut skip = BLOCK / 16;
+    // The MAC goes first. Beside its first batch it takes three blocks a double round, as that batch wants
+    // 448 bytes; two a double round then keep it ahead, and take no time of their own.
+    let (mut opened, mut done) = (HEAD, 0);
     let mut counter = BLOCKS as u32;
     while opened < data.len() {
-        let end = data.len().min(opened + BATCH - 16 * skip);
-        let more = end < data.len();
-        let threes = data[done..].as_chunks::<16>().0.as_chunks::<3>().0;
-        let threes = &threes[..threes.len().min(ROUNDS)];
-        let next = if more { Some(batch_beside(state, counter, &mut mac, threes)) } else { None };
-        if more {
+        let end = data.len().min(opened + BATCH);
+        let (blocks, _) = data[done..].as_chunks::<16>();
+        let x = if opened == HEAD {
+            let (threes, _) = blocks[..blocks.len().min(3 * ROUNDS)].as_chunks::<3>();
             done += 48 * threes.len();
-        }
+            rounds_beside(state, counter, &mut mac, threes)
+        } else {
+            let (pairs, _) = blocks[..blocks.len().min(2 * ROUNDS)].as_chunks::<2>();
+            done += 32 * pairs.len();
+            rounds_beside(state, counter, &mut mac, pairs)
+        };
         if done < end {
-            // the last of it, or a message too short to get ahead in
-            let whole = if more { (end - done).next_multiple_of(16) } else { data.len() - done };
-            mac.padded(&data[done..done + whole]);
-            done += whole;
+            // the message's last blocks: only they are ever left over
+            mac.padded(&data[done..end]);
+            done = end;
         }
-        xor(&mut data[opened..end], &ready[skip..]);
-        (opened, skip) = (end, 0);
-        if let Some(n) = next {
-            ready = n;
-            counter += BLOCKS as u32;
+        if opened == HEAD {
+            unlock(&mut data[..HEAD], head.as_flattened());
         }
+        onto_next(state, counter, x, &mut data[opened..end]);
+        opened = end;
+        counter += BLOCKS as u32;
     }
-    mac.padded(&data[done..]);
     mac.lengths(aad.len(), data.len());
     let right = crate::same(&mac.finish(), tag);
     if !right {
         // nobody is to see what a forger had decrypted: the same again puts back what came
-        let (stream, _) = Stream::new(state);
-        stream.apply(data);
+        apply(state, data);
     }
     right
 }
@@ -386,11 +432,7 @@ mod tests {
             let mut ours: std::vec::Vec<u8> = (0..len).map(|i| (i * 31) as u8).collect();
             let mut portable = ours.clone();
             // SAFETY: NEON is part of the target.
-            let key = unsafe {
-                let (stream, key) = Stream::new(&state);
-                stream.apply(&mut ours);
-                key
-            };
+            let key = unsafe { apply(&state, &mut ours) };
             assert_eq!(key, chacha::apply(state, &mut portable), "key at {len}");
             assert!(ours == portable, "bytes at {len}");
         }
