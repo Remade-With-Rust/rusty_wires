@@ -139,8 +139,13 @@ impl Sockets {
         self.port
     }
 
-    /// Change the mark on what is sent.
+    /// Change the mark on what is sent. Asking for the mark the sockets already carry asks the system
+    /// nothing: new sockets carry 0, so a tunnel with no mark starts where marks can't be set at all
+    /// (a container without the right to, qemu-user).
     pub fn set_mark(&self, mark: u32) -> io::Result<()> {
+        if mark == self.mark() {
+            return Ok(());
+        }
         self.each().try_for_each(|s| sys::set_mark(s, mark))?;
         self.mark.store(mark, Relaxed);
         Ok(())
