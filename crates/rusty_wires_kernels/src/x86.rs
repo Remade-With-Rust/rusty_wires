@@ -143,36 +143,129 @@ fn turn(v: [__m256i; 8]) -> [__m256i; 8] {
     ]
 }
 
-/// The keystream of eight blocks from `counter` on, in order, 32 bytes to a register.
+/// The first round of the columns no block counter is in, worked out once for a message: they are the
+/// same in all its blocks. Of the first column only the first sum.
+fn columns(s: &[u32; 16]) -> [u32; 16] {
+    let mut x = *s;
+    for i in 1..4 {
+        let (a, b, c, d) = (i, 4 + i, 8 + i, 12 + i);
+        x[a] = x[a].wrapping_add(x[b]);
+        x[d] = (x[d] ^ x[a]).rotate_left(16);
+        x[c] = x[c].wrapping_add(x[d]);
+        x[b] = (x[b] ^ x[c]).rotate_left(12);
+        x[a] = x[a].wrapping_add(x[b]);
+        x[d] = (x[d] ^ x[a]).rotate_left(8);
+        x[c] = x[c].wrapping_add(x[d]);
+        x[b] = (x[b] ^ x[c]).rotate_left(7);
+    }
+    x[0] = x[0].wrapping_add(x[4]);
+    x
+}
+
+/// What the rounds read from memory: the two byte shuffles, and room for the two words that take turns
+/// in one register.
+#[repr(C, align(32))]
+struct Beside {
+    turns: Turns,
+    c0: __m256i,
+    c3: __m256i,
+}
+
+/// ChaCha20's rounds over eight blocks, a word of each in every register; all of them after the first
+/// round of columns if `BEGUN`.
+///
+/// Sixteen words and something to turn them with are one more than the registers. A compiler moves 23
+/// about in a double round. Here one word of `c` is away at a time, and the quarter rounds are in an order
+/// that brings it back twice.
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn eight(state: &[u32; 16], counter: u32, t: &Turns) -> [__m256i; 16] {
-    let word = |i: usize| _mm256_set1_epi32(state[i] as i32);
-    let counters = _mm256_add_epi32(_mm256_set1_epi32(counter as i32), _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0));
-    let mut s: [__m256i; 16] = core::array::from_fn(|i| if i == 12 { counters } else { word(i) });
-    macro_rules! four {
-        ($(($a:literal $b:literal $c:literal $d:literal))*) => {
-            // one quarter round after another: side by side they would not fit the registers
-            $(s[$a] = _mm256_add_epi32(s[$a], s[$b]);
-            s[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[$d], s[$a]), t.by16);
-            s[$c] = _mm256_add_epi32(s[$c], s[$d]);
-            s[$b] = rot12(_mm256_xor_si256(s[$b], s[$c]));
-            s[$a] = _mm256_add_epi32(s[$a], s[$b]);
-            s[$d] = _mm256_shuffle_epi8(_mm256_xor_si256(s[$d], s[$a]), t.by8);
-            s[$c] = _mm256_add_epi32(s[$c], s[$d]);
-            s[$b] = rot7(_mm256_xor_si256(s[$b], s[$c]));)*
+fn rounds<const BEGUN: bool>(x: &mut [__m256i; 16]) {
+    macro_rules! quarter {
+        ($a:literal $b:literal $c:literal $d:literal) => {
+            concat!(
+                "vpaddd {", $a, "}, {", $a, "}, {", $b, "}\n",
+                "vpxor {", $d, "}, {", $d, "}, {", $a, "}\n",
+                "vpshufb {", $d, "}, {", $d, "}, ymmword ptr [{m}]\n",
+                "vpaddd {", $c, "}, {", $c, "}, {", $d, "}\n",
+                "vpxor {", $b, "}, {", $b, "}, {", $c, "}\n",
+                "vpslld {t}, {", $b, "}, 12\n",
+                "vpsrld {", $b, "}, {", $b, "}, 20\n",
+                "vpor {", $b, "}, {", $b, "}, {t}\n",
+                "vpaddd {", $a, "}, {", $a, "}, {", $b, "}\n",
+                "vpxor {", $d, "}, {", $d, "}, {", $a, "}\n",
+                "vpshufb {", $d, "}, {", $d, "}, ymmword ptr [{m} + 32]\n",
+                "vpaddd {", $c, "}, {", $c, "}, {", $d, "}\n",
+                "vpxor {", $b, "}, {", $b, "}, {", $c, "}\n",
+                "vpslld {t}, {", $b, "}, 7\n",
+                "vpsrld {", $b, "}, {", $b, "}, 25\n",
+                "vpor {", $b, "}, {", $b, "}, {t}\n",
+            )
         };
     }
-    for _ in 0..10 {
-        four!((0 4 8 12) (1 5 9 13) (2 6 10 14) (3 7 11 15));
-        four!((0 5 10 15) (1 6 11 12) (2 7 8 13) (3 4 9 14));
+    let mut m = Beside { turns: turns(), c0: x[8], c3: x[11] };
+    // the register `c0` holds the last of the row where the loop is entered in its middle
+    let mut c0 = if BEGUN { x[11] } else { x[8] };
+    // SAFETY: it reads and writes only `m`, by its fields' places, and the registers named.
+    unsafe {
+        core::arch::asm!(
+            "test {n:e}, 1",
+            "jnz 3f",
+            "2:",
+            quarter!("a0" "b0" "c0" "d0"),
+            quarter!("a1" "b1" "c1" "d1"),
+            quarter!("a2" "b2" "c2" "d2"),
+            "vmovdqa ymmword ptr [{m} + 64], {c0}",
+            "vmovdqa {c0}, ymmword ptr [{m} + 96]",
+            quarter!("a3" "b3" "c0" "d3"),
+            "3:",
+            quarter!("a0" "b1" "c2" "d3"),
+            quarter!("a1" "b2" "c0" "d0"),
+            quarter!("a3" "b0" "c1" "d2"),
+            "vmovdqa ymmword ptr [{m} + 96], {c0}",
+            "vmovdqa {c0}, ymmword ptr [{m} + 64]",
+            quarter!("a2" "b3" "c0" "d1"),
+            "sub {n:e}, 2",
+            "ja 2b",
+            m = in(reg) &raw mut m,
+            // twice the double rounds, less one if the first is half done
+            n = inout(reg) if BEGUN { 19 } else { 20 } => _,
+            a0 = inout(ymm_reg) x[0], a1 = inout(ymm_reg) x[1], a2 = inout(ymm_reg) x[2], a3 = inout(ymm_reg) x[3],
+            b0 = inout(ymm_reg) x[4], b1 = inout(ymm_reg) x[5], b2 = inout(ymm_reg) x[6], b3 = inout(ymm_reg) x[7],
+            c0 = inout(ymm_reg) c0, c1 = inout(ymm_reg) x[9], c2 = inout(ymm_reg) x[10],
+            d0 = inout(ymm_reg) x[12], d1 = inout(ymm_reg) x[13], d2 = inout(ymm_reg) x[14], d3 = inout(ymm_reg) x[15],
+            t = out(ymm_reg) _,
+            options(nostack),
+        );
     }
-    for (i, v) in s.iter_mut().enumerate() {
-        *v = _mm256_add_epi32(*v, if i == 12 { counters } else { word(i) });
-    }
+    x[8] = c0;
+    x[11] = m.c3;
+}
+
+/// The keystream of eight blocks from `counter` on, in order, 32 bytes to a register. `begun` is
+/// [`columns`] of `state`, whose own counter is 0.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn eight(state: &[u32; 16], begun: &[u32; 16], counter: u32) -> [__m256i; 16] {
+    let word = |i: usize| _mm256_set1_epi32(begun[i] as i32);
+    let counters = _mm256_add_epi32(_mm256_set1_epi32(counter as i32), _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0));
+    let mut s: [__m256i; 16] = core::array::from_fn(|i| if i == 12 { counters } else { word(i) });
+    // the column with the counter; its first sum is done
+    let by = turns();
+    s[12] = _mm256_shuffle_epi8(_mm256_xor_si256(s[12], s[0]), by.by16);
+    s[8] = _mm256_add_epi32(s[8], s[12]);
+    s[4] = rot12(_mm256_xor_si256(s[4], s[8]));
+    s[0] = _mm256_add_epi32(s[0], s[4]);
+    s[12] = _mm256_shuffle_epi8(_mm256_xor_si256(s[12], s[0]), by.by8);
+    s[8] = _mm256_add_epi32(s[8], s[12]);
+    s[4] = rot7(_mm256_xor_si256(s[4], s[8]));
+    rounds::<true>(&mut s);
+    s[12] = _mm256_add_epi32(s[12], counters);
     let low = turn([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
     let high = turn([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
-    core::array::from_fn(|i| if i % 2 == 0 { low[i / 2] } else { high[i / 2] })
+    // turned, what is added is the same for every block
+    let half = |i: usize| _mm256_set_epi32(state[i + 7] as i32, state[i + 6] as i32, state[i + 5] as i32, state[i + 4] as i32, state[i + 3] as i32, state[i + 2] as i32, state[i + 1] as i32, state[i] as i32);
+    let (first, second) = (half(0), half(8));
+    core::array::from_fn(|i| if i % 2 == 0 { _mm256_add_epi32(low[i / 2], first) } else { _mm256_add_epi32(high[i / 2], second) })
 }
 
 /// Encrypt or decrypt at most `4 * 2 * N` halves' worth with whole pairs of blocks.
@@ -206,11 +299,19 @@ fn xor(data: &mut [u8], stream: &[__m256i]) {
 
 /// Encrypt or decrypt `data` from `counter` on.
 #[target_feature(enable = "avx2,bmi2")]
-fn rest(state: &[u32; 16], mut counter: u32, mut data: &mut [u8]) {
-    let t = turns();
+fn rest(state: &[u32; 16], begun: &[u32; 16], mut counter: u32, mut data: &mut [u8]) {
     while data.len() > 384 {
         let (now, more) = data.split_at_mut(data.len().min(512));
-        xor(now, &eight(state, counter, &t));
+        let stream = eight(state, begun, counter);
+        if let Some(now) = now.as_chunks_mut().0.first_chunk_mut::<16>() {
+            // straight from the registers it was made in
+            for i in 0..16 {
+                let v = _mm256_xor_si256(stream[i], load(&now[i]));
+                store(&mut now[i], v);
+            }
+        } else {
+            xor(now, &stream);
+        }
         counter = counter.wrapping_add(8);
         data = more;
     }
@@ -225,25 +326,26 @@ fn rest(state: &[u32; 16], mut counter: u32, mut data: &mut [u8]) {
 /// The first keystream of a message, as much as its length can use: the MAC's key is the first half
 /// block, and the data starts at the second block.
 macro_rules! with_first {
-    ($state:expr, $len:expr, $stream:ident => $then:expr) => {
+    ($state:expr, $len:expr, $stream:ident, $begun:ident => $then:expr) => {
         match $len {
             0..=64 => {
-                let s = pairs::<1>($state, 0);
+                let ($begun, s) = ($state, pairs::<1>($state, 0));
                 let $stream = s.as_flattened();
                 $then
             }
             65..=192 => {
-                let s = pairs::<2>($state, 0);
+                let ($begun, s) = ($state, pairs::<2>($state, 0));
                 let $stream = s.as_flattened();
                 $then
             }
             193..=320 => {
-                let s = pairs::<3>($state, 0);
+                let ($begun, s) = ($state, pairs::<3>($state, 0));
                 let $stream = s.as_flattened();
                 $then
             }
             _ => {
-                let s = eight($state, 0, &turns());
+                let $begun = &columns($state);
+                let s = eight($state, $begun, 0);
                 let $stream = &s[..];
                 $then
             }
@@ -261,18 +363,18 @@ fn mac_key(stream: &[__m256i]) -> [u8; 32] {
 
 #[inline]
 #[target_feature(enable = "avx2,bmi2")]
-fn apply(state: &[u32; 16], stream: &[__m256i], data: &mut [u8]) {
+fn apply(state: &[u32; 16], begun: &[u32; 16], stream: &[__m256i], data: &mut [u8]) {
     let (head, more) = data.split_at_mut(data.len().min((stream.len() - 2) * 32));
     xor(head, &stream[2..]);
     if !more.is_empty() {
-        rest(state, (stream.len() / 2) as u32, more);
+        rest(state, begun, (stream.len() / 2) as u32, more);
     }
 }
 
 #[target_feature(enable = "avx2,bmi2")]
 pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; TAG] {
-    let key = with_first!(state, data.len(), stream => {
-        apply(state, stream, data);
+    let key = with_first!(state, data.len(), stream, begun => {
+        apply(state, begun, stream, data);
         mac_key(stream)
     });
     tag(&key, aad, data)
@@ -280,10 +382,10 @@ pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; TAG] 
 
 #[target_feature(enable = "avx2,bmi2")]
 pub(crate) fn open(state: &[u32; 16], aad: &[u8], data: &mut [u8], expected: &[u8; TAG]) -> bool {
-    with_first!(state, data.len(), stream => {
+    with_first!(state, data.len(), stream, begun => {
         let right = same(&tag(&mac_key(stream), aad, data), expected);
         if right {
-            apply(state, stream, data);
+            apply(state, begun, stream, data);
         }
         right
     })
