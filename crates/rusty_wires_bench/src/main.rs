@@ -213,6 +213,46 @@ const TRAFFIC: [(&str, u32, &[(usize, usize)]); 6] = [
     ("crowded", 500, &[(0, 160), (1, 160)]),
 ];
 
+/// Sixteen packets of `size` bytes sealed and opened as the tunnel does, a batch a round: `together`, or one
+/// after another.
+fn batch(together: bool, size: usize, rounds: u32) {
+    use rusty_wires_engine::proto::{self, HEADER, INITIATION_LEN, Identity, Initiator, Opening, Psk, RESPONSE_LEN, Sealing, Session, Timestamp, receive_initiation};
+    const PACKETS: usize = 16;
+    let secret = |b: u8| SecretKey::from_bytes([b; 32]);
+    let (a, b) = (Identity::new(secret(1)), Identity::new(secret(2)));
+    let (to_b, to_a) = (a.know(b.public()), b.know(a.public()));
+    let (mut init, mut resp) = ([0; INITIATION_LEN], [0; RESPONSE_LEN]);
+    let hs = Initiator::start(&a, &to_b, &Psk::NONE, secret(3), 1, Timestamp::from_unix(1, 0), &mut init).expect("an initiation");
+    let keys = receive_initiation(&b, &init, |_| Some(&to_a)).and_then(|r| r.respond(&Psk::NONE, secret(4), 2, &mut resp)).expect("a response");
+    let (mut x, mut y) = (Session::new(hs.finish(&resp).expect("keys")), Session::new(keys));
+    let each = proto::datagram_len(size, 1_420);
+    let mut bytes = vec![7u8; each * PACKETS];
+    let (mut sealing, mut opening, mut opened): (Vec<Sealing>, Vec<Opening>, Vec<proto::Opened>) = Default::default();
+    let mut passed = 0u32;
+    let start = Instant::now();
+    for _ in 0..rounds {
+        sealing.extend((0..PACKETS).map(|_| x.prepare_seal(size, 1_420).expect("a counter")));
+        let work = sealing.drain(..).zip(bytes.chunks_mut(each));
+        if together {
+            proto::seal_together(work, |r| assert_eq!(r, Ok(each)));
+        } else {
+            work.for_each(|(s, m)| assert_eq!(s.seal_in_place(m), Ok(each)));
+        }
+        opening.extend(bytes.chunks(each).map(|m| y.prepare_open(m).expect("one of ours")));
+        let work = opening.drain(..).zip(bytes.chunks_mut(each));
+        if together {
+            proto::open_together(work, |r| opened.extend(r));
+        } else {
+            work.for_each(|(o, m)| opened.extend(o.open(m)));
+        }
+        passed += opened.drain(..).filter(|o| y.accept(o).is_ok()).count() as u32;
+    }
+    let spent = start.elapsed();
+    assert_eq!(passed, rounds * PACKETS as u32);
+    assert!(bytes[HEADER..HEADER + size].iter().all(|b| *b == 7));
+    println!("{size}: {:.1} ns per packet", spent.as_nanos() as f64 / f64::from(passed));
+}
+
 /// Sealing, opening and handshakes alone, for `oracle/wireguard-go/speed_test.go` to be set beside.
 fn core() {
     use rusty_wires_engine::proto::{HEADER, INITIATION_LEN, Identity, Initiator, Psk, RESPONSE_LEN, Session, Timestamp, receive_initiation};
@@ -344,10 +384,15 @@ fn main() {
         return core();
     }
     let usage = || -> ! {
-        eprintln!("usage: rusty_wires_bench count|census|check|clock <traffic> <rounds>");
+        eprintln!("usage: rusty_wires_bench count|census|check|clock <traffic>|many<size>|alone<size> <rounds>");
         std::process::exit(2);
     };
     let [what, name, rounds] = args.as_slice() else { usage() };
+    for (way, together) in [("many", true), ("alone", false)] {
+        if let Some(Ok(size)) = name.strip_prefix(way).map(str::parse) {
+            return batch(together, size, rounds.parse().expect("how many rounds"));
+        }
+    }
     let Some((_, others, shape)) = TRAFFIC.iter().find(|t| t.0 == name) else { usage() };
     let Ok(rounds) = rounds.parse::<u32>() else { usage() };
     let packets: Vec<(usize, Vec<u8>)> = shape.iter().enumerate().map(|(i, (from, len))| (*from, packet(*from, *len, i as u32))).collect();

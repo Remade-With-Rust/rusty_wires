@@ -38,3 +38,24 @@ pub(crate) fn apply(mut state: [u32; 16], data: &mut [u8]) -> [u8; 32] {
     }
     core::array::from_fn(|i| first[i])
 }
+
+/// The first round of the columns no block counter is in, worked out once for a message: they are the
+/// same in all its blocks. Of the first column only the first sum.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn columns(s: &[u32; 16]) -> [u32; 16] {
+    let mut x = *s;
+    for i in 1..4 {
+        let (a, b, c, d) = (i, 4 + i, 8 + i, 12 + i);
+        x[a] = x[a].wrapping_add(x[b]);
+        x[d] = (x[d] ^ x[a]).rotate_left(16);
+        x[c] = x[c].wrapping_add(x[d]);
+        x[b] = (x[b] ^ x[c]).rotate_left(12);
+        x[a] = x[a].wrapping_add(x[b]);
+        x[d] = (x[d] ^ x[a]).rotate_left(8);
+        x[c] = x[c].wrapping_add(x[d]);
+        x[b] = (x[b] ^ x[c]).rotate_left(7);
+    }
+    x[0] = x[0].wrapping_add(x[4]);
+    x
+}
+

@@ -9,9 +9,12 @@
 
 #[allow(clippy::wildcard_imports)]
 use core::arch::aarch64::*;
+use core::ops::Range;
 
 use crate::a53;
+use crate::chacha::columns;
 use crate::poly1305::Poly1305;
+use crate::{Key, Message};
 
 const BLOCK: usize = 64;
 const BLOCKS: usize = 4;
@@ -47,7 +50,7 @@ fn word(state: &[u32; 16], counter: u32, i: usize) -> uint32x4_t {
 /// Encrypt or decrypt four blocks with the keystream from block `counter` on.
 #[target_feature(enable = "neon")]
 fn batch(state: &[u32; 16], counter: u32, blocks: [&mut [u8; BLOCK]; BLOCKS]) {
-    let x = rounds_beside::<0>(state, counter, &mut Poly1305::new(&[0; 32]), &[]);
+    let x = rounds_beside::<0, 0>(state, None, counter, &mut Poly1305::new(&[0; 32]), &[]);
     onto(state, counter, x, blocks);
 }
 
@@ -57,11 +60,18 @@ fn batch(state: &[u32; 16], counter: u32, blocks: [&mut [u8; BLOCK]; BLOCKS]) {
 /// A small Arm core takes one vector instruction a cycle and can take an integer one with it. The cipher is
 /// all vector and the MAC all integer, so in one loop body they cost little more than the cipher alone.
 /// One after the other, the MAC was a third of a full packet's time on a Cortex-A53.
+///
+/// Given what [`columns`] made of the state, the first double round does only what differs between blocks,
+/// and has no group beside it.
+///
+/// `FOR` is another number for every caller, and says nothing else. A copy that is called from one place is
+/// compiled into it, and what it returns stays in its registers: `#[inline]` alone left one copy for all,
+/// with sixteen vectors going through memory each time.
 #[inline]
 #[target_feature(enable = "neon")]
-fn rounds_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly1305, groups: &[[[u8; 16]; N]]) -> [uint32x4_t; 16] {
+fn rounds_beside<const N: usize, const FOR: u8>(state: &[u32; 16], begun: Option<&[u32; 16]>, counter: u32, mac: &mut Poly1305, groups: &[[[u8; 16]; N]]) -> [uint32x4_t; 16] {
     let rotate8 = load(&[3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14]);
-    let [mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3, mut c0, mut c1, mut c2, mut c3, mut d0, mut d1, mut d2, mut d3]: [uint32x4_t; 16] = core::array::from_fn(|i| word(state, counter, i));
+    let [mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3, mut c0, mut c1, mut c2, mut c3, mut d0, mut d1, mut d2, mut d3]: [uint32x4_t; 16] = core::array::from_fn(|i| word(begun.unwrap_or(state), counter, i));
 
     // four quarter rounds at once; a step of all four before the next keeps every unit fed
     macro_rules! quarters {
@@ -76,7 +86,22 @@ fn rounds_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly
             $($b = { let t = veorq_u32($b, $c); vsriq_n_u32::<25>(vshlq_n_u32::<7>(t), t) };)*
         };
     }
-    debug_assert!(groups.len() <= ROUNDS);
+    let rounds = if let Some(begun) = begun {
+        // of the first column its first sum is done, and of the others all; what `word` made of d0 is new
+        d0 = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(veorq_u32(d0, a0))));
+        c0 = vaddq_u32(c0, d0);
+        b0 = { let t = veorq_u32(b0, c0); vsriq_n_u32::<20>(vshlq_n_u32::<12>(t), t) };
+        a0 = vaddq_u32(a0, b0);
+        d0 = vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(veorq_u32(d0, a0)), rotate8));
+        c0 = vaddq_u32(c0, d0);
+        b0 = { let t = veorq_u32(b0, c0); vsriq_n_u32::<25>(vshlq_n_u32::<7>(t), t) };
+        debug_assert_eq!(begun[12], state[12]);
+        quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
+        ROUNDS - 1
+    } else {
+        ROUNDS
+    };
+    debug_assert!(groups.len() <= rounds);
     if !groups.is_empty() {
         let mut sum = mac.running();
         let mut x = [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3];
@@ -88,7 +113,7 @@ fn rounds_beside<const N: usize>(state: &[u32; 16], counter: u32, mac: &mut Poly
         [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3] = x;
         mac.resume(&sum);
     }
-    for _ in groups.len()..ROUNDS {
+    for _ in groups.len()..rounds {
         quarters!((a0, b0, c0, d0), (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3));
         quarters!((a0, b1, c2, d3), (a1, b2, c3, d0), (a2, b3, c0, d1), (a3, b0, c1, d2));
     }
@@ -290,9 +315,7 @@ pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; 16] {
     let mut mac = Poly1305::new(key);
     mac.padded(aad);
     let done = mac_blocks(&mut mac, data);
-    mac.padded(&data[done..]);
-    mac.lengths(aad.len(), data.len());
-    mac.finish()
+    mac.end(&data[done..], aad.len(), data.len())
 }
 
 /// What a message's first batch gives beside the MAC's key: three blocks.
@@ -329,7 +352,7 @@ fn apply(state: &[u32; 16], data: &mut [u8]) -> [u8; 32] {
     if let Some((_, rest)) = data.split_at_mut_checked(HEAD) {
         for (part, i) in rest.chunks_mut(BATCH).zip(1..) {
             let counter = i * BLOCKS as u32;
-            let x = rounds_beside::<0>(state, counter, &mut Poly1305::new(&[0; 32]), &[]);
+            let x = rounds_beside::<0, 0>(state, None, counter, &mut Poly1305::new(&[0; 32]), &[]);
             onto_next(state, counter, x, part);
         }
     }
@@ -347,20 +370,49 @@ pub(crate) fn seal(state: &[u32; 16], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
     let mut mac = Poly1305::new(&begin(state, data));
     mac.padded(aad);
     // what is encrypted is authenticated beside the next batch: the MAC is always one behind
-    let (mut sealed, mut done) = (HEAD, 0);
-    let mut counter = BLOCKS as u32;
-    while sealed < data.len() {
-        let (pairs, _) = data[done..sealed].as_chunks::<16>().0.as_chunks::<2>();
-        let x = rounds_beside(state, counter, &mut mac, pairs);
-        done += 32 * pairs.len();
-        let end = data.len().min(sealed + BATCH);
-        onto_next(state, counter, x, &mut data[sealed..end]);
-        sealed = end;
-        counter += BLOCKS as u32;
+    let done = seal_rest(state, &mut mac, data);
+    mac.end(&data[done..], aad.len(), data.len())
+}
+
+/// Encrypt or decrypt the batch `data[at]`, with as much of the MAC beside it as there is: from `done` on,
+/// `N` blocks a double round, up to the batch if it is being encrypted and past it if decrypted (`OPEN`).
+///
+/// One function for all of a batch, so that its sixteen registers are never put into memory between the
+/// rounds and the data.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn next<const N: usize, const OPEN: bool>(state: &[u32; 16], begun: &[u32; 16], counter: u32, mac: &mut Poly1305, data: &mut [u8], done: &mut usize, at: Range<usize>) {
+    let there = if OPEN { data.len() } else { at.start };
+    // three blocks a double round want all ten of them
+    let (begun, most) = if N == 2 { (Some(begun), ROUNDS - 1) } else { (None, ROUNDS) };
+    let (groups, _) = data[*done..there].as_chunks::<16>().0.as_chunks::<N>();
+    let groups = &groups[..groups.len().min(most)];
+    let x = if OPEN { rounds_beside::<N, 1>(state, begun, counter, mac, groups) } else { rounds_beside::<N, 2>(state, begun, counter, mac, groups) };
+    *done += 16 * N * groups.len();
+    if OPEN && *done < at.end {
+        // the message's last blocks: only they are ever left over
+        mac.padded(&data[*done..at.end]);
+        *done = at.end;
     }
-    mac.padded(&data[done..]);
-    mac.lengths(aad.len(), data.len());
-    mac.finish()
+    onto_next(state, counter, x, &mut data[at]);
+}
+
+/// What of `data` comes after its first batch, with the MAC of what is encrypted beside it; how many bytes
+/// the MAC has.
+#[inline]
+#[target_feature(enable = "neon")]
+fn seal_rest(state: &[u32; 16], mac: &mut Poly1305, data: &mut [u8]) -> usize {
+    let (mut sealed, mut done, mut counter) = (HEAD, 0, BLOCKS as u32);
+    if sealed < data.len() {
+        let begun = columns(state);
+        while sealed < data.len() {
+            let end = data.len().min(sealed + BATCH);
+            next::<2, false>(state, &begun, counter, mac, data, &mut done, sealed..end);
+            sealed = end;
+            counter += BLOCKS as u32;
+        }
+    }
+    done
 }
 
 /// [`crate::Key::open`], from its state.
@@ -372,49 +424,159 @@ pub(crate) fn open(state: &[u32; 16], aad: &[u8], data: &mut [u8], tag: &[u8; 16
     mac.padded(aad);
     if data.len() <= HEAD {
         let ahead = mac_blocks(&mut mac, data);
-        mac.padded(&data[ahead..]);
-        mac.lengths(aad.len(), data.len());
-        let right = crate::same(&mac.finish(), tag);
+        let right = crate::same(&mac.end(&data[ahead..], aad.len(), data.len()), tag);
         if right {
             unlock(data, head.as_flattened());
         }
         return right;
     }
+    open_rest(state, mac, aad.len(), &head, data, tag)
+}
+
+/// [`open`] for more than one batch, from where the first one's keystream is made: `head`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn open_rest(state: &[u32; 16], mut mac: Poly1305, aad: usize, head: &[[u8; BLOCK]; BLOCKS - 1], data: &mut [u8], tag: &[u8; 16]) -> bool {
     // The MAC goes first. Beside its first batch it takes three blocks a double round, as that batch wants
     // 448 bytes; two a double round then keep it ahead, and take no time of their own.
-    let (mut opened, mut done) = (HEAD, 0);
-    let mut counter = BLOCKS as u32;
+    let begun = columns(state);
+    let (mut opened, mut done, mut counter) = (HEAD, 0, BLOCKS as u32);
     while opened < data.len() {
         let end = data.len().min(opened + BATCH);
-        let (blocks, _) = data[done..].as_chunks::<16>();
-        let x = if opened == HEAD {
-            let (threes, _) = blocks[..blocks.len().min(3 * ROUNDS)].as_chunks::<3>();
-            done += 48 * threes.len();
-            rounds_beside(state, counter, &mut mac, threes)
-        } else {
-            let (pairs, _) = blocks[..blocks.len().min(2 * ROUNDS)].as_chunks::<2>();
-            done += 32 * pairs.len();
-            rounds_beside(state, counter, &mut mac, pairs)
-        };
-        if done < end {
-            // the message's last blocks: only they are ever left over
-            mac.padded(&data[done..end]);
-            done = end;
-        }
         if opened == HEAD {
+            next::<3, true>(state, &begun, counter, &mut mac, data, &mut done, opened..end);
             unlock(&mut data[..HEAD], head.as_flattened());
+        } else {
+            next::<2, true>(state, &begun, counter, &mut mac, data, &mut done, opened..end);
         }
-        onto_next(state, counter, x, &mut data[opened..end]);
         opened = end;
         counter += BLOCKS as u32;
     }
-    mac.lengths(aad.len(), data.len());
-    let right = crate::same(&mac.finish(), tag);
+    let right = crate::same(&mac.end(&[], aad, data.len()), tag);
     if !right {
         // nobody is to see what a forger had decrypted: the same again puts back what came
         apply(state, data);
     }
     right
+}
+
+/// A MAC whose key is known and whose blocks are not all in it: what is left of it can go beside the
+/// next message's first batch.
+struct Behind {
+    mac: Poly1305,
+    /// How many of its message's bytes are in.
+    done: usize,
+}
+
+/// From how many blocks on a MAC goes beside the next message's cipher. Four are what the smallest packets
+/// have, and a model of the Cortex-A53 has them 6% faster so than one after the other.
+const WORTH: usize = 4;
+
+impl Behind {
+    /// The rest of the MAC, and beside as much of it as there is the next message's first batch, as
+    /// [`start`]: the tag, and the next MAC's key.
+    #[inline(never)]
+    #[target_feature(enable = "neon")]
+    fn finish_and_start(mut self, data: &[u8], state: &[u32; 16], head: &mut [[u8; BLOCK]; BLOCKS - 1]) -> ([u8; 16], [u8; 32]) {
+        let (blocks, _) = data[self.done..].as_chunks::<16>();
+        let x = if blocks.len() > 2 * ROUNDS + 1 {
+            let (threes, _) = blocks[..blocks.len().min(3 * ROUNDS)].as_chunks::<3>();
+            self.done += 48 * threes.len();
+            rounds_beside::<3, 3>(state, None, 0, &mut self.mac, threes)
+        } else {
+            let (pairs, _) = blocks[..blocks.len().min(2 * ROUNDS)].as_chunks::<2>();
+            self.done += 32 * pairs.len();
+            rounds_beside::<2, 3>(state, None, 0, &mut self.mac, pairs)
+        };
+        let mut key = [0; BLOCK];
+        let [a, b, c] = head;
+        onto(state, 0, x, [&mut key, a, b, c]);
+        (self.finish(data), core::array::from_fn(|i| key[i]))
+    }
+
+    /// Whether it is worth waiting for the next message.
+    fn waits(&self, data: &[u8]) -> bool {
+        data.len() - self.done >= 16 * WORTH
+    }
+
+    fn finish(self, data: &[u8]) -> [u8; 16] {
+        self.mac.end(&data[self.done..], 0, data.len())
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon")]
+pub(crate) fn seal_many(key: &Key, messages: &mut [Message<'_>]) {
+    let mut behind: Option<Behind> = None;
+    for i in 0..messages.len() {
+        let (before, [m, ..]) = messages.split_at_mut(i) else { unreachable!() };
+        let state = &key.state(m.counter);
+        let mac_key = if let (Some(b), Some(last)) = (behind.take(), before.last_mut()) {
+            let mut short = [[0; BLOCK]; BLOCKS - 1];
+            let key;
+            if let Some(head) = m.data.as_chunks_mut().0.first_chunk_mut() {
+                (last.tag, key) = b.finish_and_start(last.data, state, head);
+            } else {
+                (last.tag, key) = b.finish_and_start(last.data, state, &mut short);
+                unlock(m.data, short.as_flattened());
+            }
+            key
+        } else {
+            begin(state, m.data)
+        };
+        let mut b = Behind { mac: Poly1305::new(&mac_key), done: 0 };
+        b.done = seal_rest(state, &mut b.mac, m.data);
+        if b.waits(m.data) && i + 1 < messages.len() {
+            behind = Some(b);
+        } else {
+            // alone, a long one has the vector MAC
+            let m = &mut messages[i];
+            b.done += mac_blocks(&mut b.mac, &m.data[b.done..]);
+            m.tag = b.finish(m.data);
+        }
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon")]
+pub(crate) fn open_many(key: &Key, messages: &mut [Message<'_>]) {
+    // a short one whose keystream is made and whose MAC is not leaves its keystream in one of these, and
+    // the next has the other
+    let (mut head, mut other) = (&mut [[0; BLOCK]; BLOCKS - 1], &mut [[0; BLOCK]; BLOCKS - 1]);
+    let mut behind: Option<Behind> = None;
+    let settle = |m: &mut Message<'_>, tag: [u8; 16], head: &[[u8; BLOCK]; BLOCKS - 1]| {
+        m.right = crate::same(&tag, &m.tag);
+        if m.right {
+            unlock(m.data, head.as_flattened());
+        }
+    };
+    for i in 0..messages.len() {
+        let more = i + 1 < messages.len();
+        let (before, [m, ..]) = messages.split_at_mut(i) else { unreachable!() };
+        let state = &key.state(m.counter);
+        core::mem::swap(&mut head, &mut other);
+        // it is encrypted in place, so what is there must be zeros
+        *head = [[0; BLOCK]; BLOCKS - 1];
+        let mac_key = if let (Some(b), Some(last)) = (behind.take(), before.last_mut()) {
+            let (tag, key) = b.finish_and_start(last.data, state, head);
+            settle(last, tag, other);
+            key
+        } else {
+            start(state, head)
+        };
+        let mac = Poly1305::new(&mac_key);
+        if m.data.len() > HEAD {
+            m.right = open_rest(state, mac, 0, head, m.data, &m.tag);
+            continue;
+        }
+        let b = Behind { mac, done: 0 };
+        if more && b.waits(m.data) {
+            behind = Some(b);
+        } else {
+            let tag = b.finish(m.data);
+            settle(m, tag, head);
+        }
+    }
 }
 
 #[cfg(test)]

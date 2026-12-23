@@ -4,8 +4,9 @@
 
 use core::arch::x86_64::*;
 
+use crate::chacha::columns;
 use crate::poly1305::{self, Poly1305};
-use crate::{TAG, same};
+use crate::{Key, Message, TAG, same};
 
 cpufeatures::new!(avx2, "avx2", "bmi2");
 
@@ -143,25 +144,6 @@ fn turn(v: [__m256i; 8]) -> [__m256i; 8] {
     ]
 }
 
-/// The first round of the columns no block counter is in, worked out once for a message: they are the
-/// same in all its blocks. Of the first column only the first sum.
-fn columns(s: &[u32; 16]) -> [u32; 16] {
-    let mut x = *s;
-    for i in 1..4 {
-        let (a, b, c, d) = (i, 4 + i, 8 + i, 12 + i);
-        x[a] = x[a].wrapping_add(x[b]);
-        x[d] = (x[d] ^ x[a]).rotate_left(16);
-        x[c] = x[c].wrapping_add(x[d]);
-        x[b] = (x[b] ^ x[c]).rotate_left(12);
-        x[a] = x[a].wrapping_add(x[b]);
-        x[d] = (x[d] ^ x[a]).rotate_left(8);
-        x[c] = x[c].wrapping_add(x[d]);
-        x[b] = (x[b] ^ x[c]).rotate_left(7);
-    }
-    x[0] = x[0].wrapping_add(x[4]);
-    x
-}
-
 /// What the rounds read from memory: the two byte shuffles, and room for the two words that take turns
 /// in one register.
 #[repr(C, align(32))]
@@ -260,6 +242,36 @@ fn eight(state: &[u32; 16], begun: &[u32; 16], counter: u32) -> [__m256i; 16] {
     s[4] = rot7(_mm256_xor_si256(s[4], s[8]));
     rounds::<true>(&mut s);
     s[12] = _mm256_add_epi32(s[12], counters);
+    blocks(state, s)
+}
+
+/// Eight blocks under one key that need not be of one message: `at` says which block of the message with
+/// which counter. `state` is the key's, with no counters in it.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn eight_of(state: &[u32; 16], at: &[(u32, u64); 8]) -> [__m256i; 16] {
+    let of = |f: fn(&(u32, u64)) -> u32| {
+        let w: [i32; 8] = core::array::from_fn(|i| f(&at[i]) as i32);
+        _mm256_set_epi32(w[7], w[6], w[5], w[4], w[3], w[2], w[1], w[0])
+    };
+    let (block, low, high) = (of(|a| a.0), of(|a| a.1 as u32), of(|a| (a.1 >> 32) as u32));
+    let mut s: [__m256i; 16] = core::array::from_fn(|i| match i {
+        12 => block,
+        14 => low,
+        15 => high,
+        _ => _mm256_set1_epi32(state[i] as i32),
+    });
+    rounds::<false>(&mut s);
+    s[12] = _mm256_add_epi32(s[12], block);
+    s[14] = _mm256_add_epi32(s[14], low);
+    s[15] = _mm256_add_epi32(s[15], high);
+    blocks(state, s)
+}
+
+/// The rounds' words turned into blocks, and `state` added to each.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn blocks(state: &[u32; 16], s: [__m256i; 16]) -> [__m256i; 16] {
     let low = turn([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
     let high = turn([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
     // turned, what is added is the same for every block
@@ -403,9 +415,7 @@ pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; TAG] {
     mac.padded(aad);
     let (fours, end) = data.as_chunks::<64>();
     absorb(&mut mac, fours);
-    mac.padded(end);
-    mac.lengths(aad.len(), data.len());
-    mac.finish()
+    mac.end(end, aad.len(), data.len())
 }
 
 const LIMB: u64 = (1 << 26) - 1;
@@ -637,5 +647,82 @@ pub(crate) fn blake2s(h: &mut [u32; 8], block: &[u8; 64], count: u64, end: u32) 
     unsafe {
         _mm_storeu_si128(h.as_mut_ptr().cast(), halves[0]);
         _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), halves[1]);
+    }
+}
+
+/// How many blocks a message takes, with the one its MAC's key is from.
+fn blocks_of(m: &Message<'_>) -> usize {
+    1 + m.data.len().div_ceil(64)
+}
+
+/// How many of the first messages fit one batch of eight blocks together: one if no two do.
+fn fit(messages: &[Message<'_>]) -> usize {
+    let (mut many, mut used) = (0, 0);
+    for m in messages {
+        used += blocks_of(m);
+        if used > 8 {
+            break;
+        }
+        many += 1;
+    }
+    many.max(1)
+}
+
+/// The keystream of messages that [`fit`] one batch, one after another, each from its MAC's key on.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+fn together(state: &[u32; 16], messages: &[Message<'_>]) -> [__m256i; 16] {
+    let (mut at, mut used) = ([(0, 0); 8], 0);
+    for m in messages {
+        let blocks = blocks_of(m);
+        for (i, lane) in at[used..].iter_mut().take(blocks).enumerate() {
+            *lane = (i as u32, m.counter);
+        }
+        used += blocks;
+    }
+    eight_of(state, &at)
+}
+
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) fn seal_many(key: &Key, mut messages: &mut [Message<'_>]) {
+    let state = key.state(0);
+    while !messages.is_empty() {
+        let (now, more) = messages.split_at_mut(fit(messages));
+        if let [m] = now {
+            m.tag = seal(&key.state(m.counter), &[], m.data);
+        } else {
+            let stream = together(&state, now);
+            let mut stream = &stream[..];
+            for m in now {
+                let next = 2 * blocks_of(m);
+                xor(m.data, &stream[2..]);
+                m.tag = tag(&mac_key(stream), &[], m.data);
+                stream = &stream[next..];
+            }
+        }
+        messages = more;
+    }
+}
+
+#[target_feature(enable = "avx2,bmi2")]
+pub(crate) fn open_many(key: &Key, mut messages: &mut [Message<'_>]) {
+    let state = key.state(0);
+    while !messages.is_empty() {
+        let (now, more) = messages.split_at_mut(fit(messages));
+        if let [m] = now {
+            m.right = open(&key.state(m.counter), &[], m.data, &m.tag);
+        } else {
+            let stream = together(&state, now);
+            let mut stream = &stream[..];
+            for m in now {
+                let next = 2 * blocks_of(m);
+                m.right = same(&tag(&mac_key(stream), &[], m.data), &m.tag);
+                if m.right {
+                    xor(m.data, &stream[2..]);
+                }
+                stream = &stream[next..];
+            }
+        }
+        messages = more;
     }
 }

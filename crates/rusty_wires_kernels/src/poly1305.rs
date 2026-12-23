@@ -11,9 +11,7 @@
 pub(crate) fn tag(key: &[u8; 32], aad: &[u8], data: &[u8]) -> [u8; 16] {
     let mut mac = Poly1305::new(key);
     mac.padded(aad);
-    mac.padded(data);
-    mac.lengths(aad.len(), data.len());
-    mac.finish()
+    mac.end(data, aad.len(), data.len())
 }
 
 /// The sum so far is `h[0] + h[1]·2^64 + h[2]·2^128`, below 2^131 between blocks.
@@ -104,10 +102,12 @@ impl Poly1305 {
         }
     }
 
-    /// The block that ends a message.
+    /// The tag, after the last of the data and the block with both lengths.
     #[cfg_attr(target_arch = "x86_64", inline(always))]
-    pub fn lengths(&mut self, aad: usize, data: usize) {
+    pub fn end(mut self, last: &[u8], aad: usize, data: usize) -> [u8; 16] {
+        self.padded(last);
         self.blocks(&[(aad as u128 | (data as u128) << 64).to_le_bytes()]);
+        self.finish()
     }
 
     /// `h = (h + block + 2^128) · r mod 2^130 - 5`, for each.

@@ -2,7 +2,7 @@
 
 use zeroize::Zeroizing;
 
-use rusty_wires_kernels::Key;
+use rusty_wires_kernels::{Key, Message};
 
 use crate::crypto::TAG;
 use crate::message::{index, put, take};
@@ -146,15 +146,21 @@ pub fn datagram_len(packet: usize, mtu: usize) -> usize {
 
 /// Seal the `packet` bytes of `out` after the header's room.
 fn write(key: &Key, theirs: u32, counter: u64, packet: usize, mtu: usize, out: &mut [u8]) -> Result<usize, Error> {
+    let (body, tag) = frame(theirs, counter, packet, mtu, out)?;
+    *tag = key.seal(counter, &[], body);
+    Ok(body.len() + TRANSPORT_OVERHEAD)
+}
+
+/// All of a message but its sealing: the padded packet in it, and the place for its tag.
+fn frame(theirs: u32, counter: u64, packet: usize, mtu: usize, out: &mut [u8]) -> Result<(&mut [u8], &mut [u8; TAG]), Error> {
     let len = datagram_len(packet, mtu);
     let out = out.get_mut(..len).ok_or(Error::ShortBuffer)?;
     put(out, 0, &4u32.to_le_bytes());
     put(out, 4, &theirs.to_le_bytes());
     put(out, 8, &counter.to_le_bytes());
-    let (body, tag) = out[HEADER..].split_at_mut(len - TRANSPORT_OVERHEAD);
+    let (body, tag) = out[HEADER..].split_last_chunk_mut().ok_or(Error::ShortBuffer)?;
     body[packet..].fill(0);
-    tag.copy_from_slice(&key.seal(counter, &[], body));
-    Ok(len)
+    Ok((body, tag))
 }
 
 /// Open a message that was checked.
@@ -178,6 +184,72 @@ impl Sealing {
     /// As [`Session::seal_in_place`]: the packet is in `out` already, after room for the [`HEADER`].
     pub fn seal_in_place(self, out: &mut [u8]) -> Result<usize, Error> {
         write(&self.key, self.theirs, self.counter, self.packet, self.mtu, out)
+    }
+}
+
+/// How many go through the cipher together at most.
+const TOGETHER: usize = 16;
+
+fn nothing<'a>() -> [Message<'a>; TOGETHER] {
+    core::array::from_fn(|_| Message { counter: 0, data: &mut [], tag: [0; TAG], right: false })
+}
+
+/// [`Sealing::seal_in_place`] for each, in order, and what came of it to `done`. For less than one after
+/// another where neighbours are of one session.
+pub fn seal_together<'a>(each: impl Iterator<Item = (Sealing, &'a mut [u8])>, mut done: impl FnMut(Result<usize, Error>)) {
+    let mut each = each.peekable();
+    while let Some((first, out)) = each.next() {
+        let Sealing { key, theirs, counter, packet, mtu } = first;
+        let (mut messages, mut tags, mut n) = (nothing(), [const { None }; TOGETHER], 0);
+        // one that has no room ends its group, and is told of after it
+        let mut last = frame(theirs, counter, packet, mtu, out).map(|f| (counter, f)).map_err(Some);
+        while let Ok((counter, (data, tag))) = last {
+            (messages[n].counter, messages[n].data, tags[n]) = (counter, data, Some(tag));
+            n += 1;
+            if n == TOGETHER {
+                last = Err(None);
+                break;
+            }
+            last = match each.next_if(|(s, _)| s.key.is(&key)) {
+                Some((s, out)) => frame(s.theirs, s.counter, s.packet, s.mtu, out).map(|f| (s.counter, f)).map_err(Some),
+                None => Err(None),
+            };
+        }
+        key.seal_many(&mut messages[..n]);
+        for (tag, m) in tags.into_iter().flatten().zip(&messages) {
+            *tag = m.tag;
+            done(Ok(m.data.len() + TRANSPORT_OVERHEAD));
+        }
+        if let Err(Some(e)) = last {
+            done(Err(e));
+        }
+    }
+}
+
+/// [`Opening::open`] for each, in order, and what came of it to `done`, as [`seal_together`].
+pub fn open_together<'a>(each: impl Iterator<Item = (Opening, &'a mut [u8])>, mut done: impl FnMut(Result<Opened, Error>)) {
+    fn parts(message: &mut [u8]) -> Option<(&mut [u8], [u8; TAG])> {
+        let (body, tag) = message.get_mut(HEADER..)?.split_last_chunk_mut()?;
+        Some((body, *tag))
+    }
+    let mut each = each.peekable();
+    while let Some((first, message)) = each.next() {
+        let Opening { key, ours, counter } = first;
+        let (mut messages, mut n) = (nothing(), 0);
+        // one that is too short to be a message ends its group, and is told of after it
+        let mut next = Some((counter, parts(message)));
+        while let Some((counter, Some((data, tag)))) = next {
+            (messages[n].counter, messages[n].data, messages[n].tag) = (counter, data, tag);
+            n += 1;
+            next = if n < TOGETHER { each.next_if(|(o, _)| o.ours == ours && o.key.is(&key)).map(|(o, message)| (o.counter, parts(message))) } else { None };
+        }
+        key.open_many(&mut messages[..n]);
+        for m in &messages[..n] {
+            done(if m.right { Ok(Opened { ours, counter: m.counter, packet: m.data.len() }) } else { Err(Error::BadSeal) });
+        }
+        if next.is_some() {
+            done(Err(Error::Malformed));
+        }
     }
 }
 
@@ -221,12 +293,81 @@ impl Opened {
 
 #[cfg(test)]
 mod tests {
+    use std::{vec, vec::Vec};
+
     use super::*;
 
     #[test]
     fn padding_hides_the_length_but_never_outgrows_the_mtu() {
         for (len, mtu, pad) in [(0, 1420, 0), (1, 1420, 15), (16, 1420, 0), (1410, 1420, 10), (1420, 1420, 0), (1417, 0, 7), (1421, 1420, 15), (2839, 1420, 1)] {
             assert_eq!(padding(len, mtu), pad, "{len} at {mtu}");
+        }
+    }
+
+    /// Groups of every make-up: sessions that change, more than fit one group, forged messages, and ones
+    /// with no room or too short to be messages at all, first, last and among others.
+    #[test]
+    fn together_is_one_after_another() {
+        let session = |i: u32| {
+            let (one, other) = (Zeroizing::new([i as u8; 32]), Zeroizing::new([!i as u8; 32]));
+            let there = Session::new(Keys { send: one.clone(), recv: other.clone(), ours: i, theirs: 100 + i });
+            (there, Session::new(Keys { send: other, recv: one, ours: 100 + i, theirs: i }))
+        };
+        let mut x = 1u64;
+        let mut random = |below: usize| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (x >> 33) as usize % below
+        };
+        for round in 0..400 {
+            let mut alone: Vec<_> = (1..4).map(session).collect();
+            let mut group: Vec<_> = (1..4).map(session).collect();
+            let (mut works, mut rooms, mut expected, mut of) = (vec![], vec![], vec![], vec![]);
+            let mut who = 0;
+            for _ in 0..random(40) {
+                if random(8) == 0 {
+                    who = random(3);
+                }
+                let packet = if round % 2 == 0 { random(200) } else { random(1_421) };
+                let mut room = vec![7u8; datagram_len(packet, 1_420) + random(20)];
+                if random(12) == 0 {
+                    room.truncate(random(datagram_len(packet, 1_420)));
+                }
+                works.push(group[who].0.prepare_seal(packet, 1_420).unwrap());
+                rooms.push(room.clone());
+                let r = alone[who].0.prepare_seal(packet, 1_420).unwrap().seal_in_place(&mut room);
+                expected.push((r, room));
+                of.push(who);
+            }
+            let mut got = vec![];
+            seal_together(works.into_iter().zip(rooms.iter_mut().map(|r| &mut r[..])), |r| got.push(r));
+            assert_eq!(got.len(), expected.len());
+            for (i, (r, room)) in expected.iter().enumerate() {
+                assert_eq!((&got[i], &rooms[i]), (r, room), "sealed {i} of {round}");
+            }
+
+            // what arrived, some of it damaged
+            let (mut works, mut messages, mut expected) = (vec![], vec![], vec![]);
+            for ((r, mut m), who) in got.into_iter().zip(rooms).zip(of) {
+                let Ok(len) = r else { continue };
+                m.truncate(len);
+                let work = |s: &(Session, Session), m: &[u8]| s.1.prepare_open(m).unwrap();
+                works.push(work(&group[who], &m));
+                let one = work(&alone[who], &m);
+                match random(10) {
+                    0 => { let at = HEADER + random(len - HEADER); m[at] ^= 1 << random(8) }
+                    1 => m.truncate(random(TRANSPORT_OVERHEAD)),
+                    _ => {}
+                }
+                messages.push(m.clone());
+                let r = one.open(&mut m).map(|o| (o.ours, o.counter, o.packet));
+                expected.push((r, m));
+            }
+            let mut got = vec![];
+            open_together(works.into_iter().zip(messages.iter_mut().map(|m| &mut m[..])), |r| got.push(r.map(|o| (o.ours, o.counter, o.packet))));
+            assert_eq!(got.len(), expected.len());
+            for (i, (r, m)) in expected.iter().enumerate() {
+                assert_eq!((&got[i], &messages[i]), (r, m), "opened {i} of {round}");
+            }
         }
     }
 }

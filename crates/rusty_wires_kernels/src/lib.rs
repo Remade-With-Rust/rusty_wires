@@ -35,6 +35,18 @@ pub use blake2s::Blake2s;
 /// A tag's length.
 pub const TAG: usize = 16;
 
+/// One of several messages under one key, for [`Key::seal_many`] and [`Key::open_many`].
+pub struct Message<'a> {
+    /// Its counter: no two sealed under a key may share one.
+    pub counter: u64,
+    /// Encrypted or decrypted in place.
+    pub data: &'a mut [u8],
+    /// Written by sealing, read by opening.
+    pub tag: [u8; TAG],
+    /// Whether opening found the tag right. If not, `data` is as it came.
+    pub right: bool,
+}
+
 /// A key, ready for messages. Wiped when it goes.
 #[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct Key([u32; 8]);
@@ -89,6 +101,50 @@ impl Key {
             }
             right
         }
+    }
+
+    /// [`Self::seal`] each of them, with no additional data. Short ones share the vector code's batches,
+    /// and on 64-bit Arm one's MAC is worked out beside the next one's cipher.
+    pub fn seal_many(&self, messages: &mut [Message<'_>]) {
+        #[cfg(target_arch = "x86_64")]
+        if x86::there() {
+            // SAFETY: AVX2 and BMI2 are there, which is all this asks.
+            return unsafe { x86::seal_many(self, messages) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON, which is all this asks, is part of every such target we build for.
+            unsafe { neon::seal_many(self, messages) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for m in messages {
+            m.tag = self.seal(m.counter, &[], m.data);
+        }
+    }
+
+    /// [`Self::open`] each of them, as [`Self::seal_many`] seals. One that is wrong harms no other.
+    pub fn open_many(&self, messages: &mut [Message<'_>]) {
+        #[cfg(target_arch = "x86_64")]
+        if x86::there() {
+            // SAFETY: AVX2 and BMI2 are there, which is all this asks.
+            return unsafe { x86::open_many(self, messages) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: as above.
+            unsafe { neon::open_many(self, messages) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for m in messages {
+            m.right = self.open(m.counter, &[], m.data, &m.tag);
+        }
+    }
+
+    /// Whether both are the same key, in time that does not depend on where they differ.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        let two = |k: &[u32; 8], i: usize| u64::from(k[i]) | u64::from(k[i + 1]) << 32;
+        core::hint::black_box([0, 2, 4, 6].iter().fold(0, |d, &i| d | (two(&self.0, i) ^ two(&other.0, i)))) == 0
     }
 
     fn state(&self, counter: u64) -> [u32; 16] {
@@ -169,6 +225,47 @@ mod tests {
             wrong[len % 16] ^= 0x80;
             assert!(!key.open(counter, &aad, &mut b, &wrong) && a == b, "left alone at {len}");
             assert!(key.open(counter, &aad, &mut b, &tag) && b == plain, "opened at {len}");
+        }
+    }
+
+    /// Several at once are each of them alone, whatever their lengths, and a forged one among them is
+    /// found and left as it came.
+    #[test]
+    fn many_are_each_alone() {
+        let mut x = 1u64;
+        let mut random = |below: usize| {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (x >> 33) as usize % below
+        };
+        let lengths = [0, 1, 15, 16, 48, 63, 64, 65, 80, 128, 160, 191, 192, 193, 208, 256, 320, 321, 448, 512, 576, 1_280, 1_420];
+        for round in 0..3_000 {
+            let key = Key::new(&core::array::from_fn(|i| (i * 7 + round) as u8));
+            let plain: Vec<Vec<u8>> = (0..random(12)).map(|_| {
+                let len = match round % 3 { 0 => lengths[random(lengths.len())], 1 => random(200), _ => random(1_500) };
+                (0..len).map(|_| random(256) as u8).collect()
+            }).collect();
+            let start = if round % 7 == 0 { u64::from(u32::MAX) - 3 } else { round as u64 };
+            let alone: Vec<(Vec<u8>, [u8; TAG])> = plain.iter().enumerate().map(|(i, p)| {
+                let mut p = p.clone();
+                let tag = portable(&key, start + i as u64, &[], &mut p);
+                (p, tag)
+            }).collect();
+            let mut bytes = plain.clone();
+            let mut messages: Vec<Message> = bytes.iter_mut().enumerate().map(|(i, data)| Message { counter: start + i as u64, data, tag: [0; TAG], right: false }).collect();
+            key.seal_many(&mut messages);
+            for (i, (m, (data, tag))) in messages.iter().zip(&alone).enumerate() {
+                assert!(*m.data == data[..] && m.tag == *tag, "{i} of round {round}, {} bytes", data.len());
+            }
+            let forged = random(24);
+            if let Some(m) = messages.get_mut(forged) {
+                if m.data.is_empty() || round % 2 == 0 { m.tag[random(TAG)] ^= 1 << random(8) } else { let at = random(m.data.len()); m.data[at] ^= 1 << random(8) }
+            }
+            let came: Option<Vec<u8>> = messages.get(forged).map(|m| m.data.to_vec());
+            key.open_many(&mut messages);
+            for (i, (m, p)) in messages.iter().zip(&plain).enumerate() {
+                assert_eq!(m.right, i != forged, "{i} of round {round}");
+                assert!(*m.data == *if i == forged { came.as_ref().unwrap() } else { p }, "{i} of round {round}");
+            }
         }
     }
 

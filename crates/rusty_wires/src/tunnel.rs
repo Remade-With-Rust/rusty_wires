@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusty_wires_conf::Update;
 use rusty_wires_conf::control::{self, Refused, Request, Shown};
-use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len};
+use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len, open_together, seal_together};
 use rusty_wires_engine::{Device, HEADROOM, Now, PostQuantum, Random, Sink};
 use rusty_wires_tun::offload::{Cut, Joiner, split};
 use rusty_wires_tun::offload;
@@ -288,6 +288,20 @@ pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
     t.serve(&control).map_err(|e| format!("{name}: {e}"))
 }
 
+/// The parts of `bytes` that begin at `starts`, which ascend; each ends where the next begins.
+fn rooms(mut bytes: &mut [u8], starts: impl Iterator<Item = usize>) -> impl Iterator<Item = &mut [u8]> {
+    let mut starts = starts.peekable();
+    let mut gone = 0;
+    std::iter::from_fn(move || {
+        let start = starts.next()?;
+        let left = std::mem::take(&mut bytes).split_at_mut(start - gone).1;
+        let end = starts.peek().map_or(left.len(), |next| next - start);
+        let (room, more) = left.split_at_mut(end);
+        (bytes, gone) = (more, start + end);
+        Some(room)
+    })
+}
+
 /// The same datagram length to one address, standing end to end: one system call.
 struct Run {
     to: SocketAddr,
@@ -358,7 +372,10 @@ impl Tunnel {
         // their packets, and then the datagrams those become
         let mut out = Cut::default();
         let mut read: Vec<(usize, usize)> = Vec::new();
-        let mut sealing: Vec<(usize, SocketAddr, Sealing)> = Vec::new();
+        let mut sealing: Vec<Sealing> = Vec::new();
+        // where each of those goes: its place in `out`, and to whom
+        let mut places: Vec<(usize, SocketAddr)> = Vec::new();
+        let mut lengths = Vec::new();
         let mut runs: Vec<Run> = Vec::new();
         let mut aside = Aside::default();
         let mut turn = None;
@@ -372,13 +389,15 @@ impl Tunnel {
             self.with(|d, now| {
                 for (at, len) in out.packets.drain(..) {
                     if let Some((to, s)) = d.prepare_from_tunnel(&out.bytes[at + HEADROOM..at + HEADROOM + len], now, &mut aside) {
-                        sealing.push((at, to, s));
+                        sealing.push(s);
+                        places.push((at, to));
                     }
                 }
             });
-            for (at, to, s) in sealing.drain(..) {
+            seal_together(sealing.drain(..).zip(rooms(&mut out.bytes, places.iter().map(|p| p.0))), |len| lengths.push(len));
+            for ((at, to), len) in places.drain(..).zip(lengths.drain(..)) {
                 // it has no room only if the MTU changed under it
-                let Ok(len) = s.seal_in_place(&mut out.bytes[at..]) else { continue };
+                let Ok(len) = len else { continue };
                 match runs.last_mut() {
                     // a shorter one ends its run
                     Some(r) if r.to == to && r.end == at && len <= r.each && (r.end - r.at) == r.each * r.count && r.count < MOST && at + len - r.at <= LONGEST => {
@@ -452,7 +471,8 @@ impl Tunnel {
     fn inward(&self) {
         let mut datagrams = vec![0u8; BATCH + FRAME];
         let mut got: Vec<(usize, usize, SocketAddr)> = Vec::new();
-        let mut opening: Vec<(usize, usize, SocketAddr, Opening)> = Vec::new();
+        let mut opening: Vec<Opening> = Vec::new();
+        let mut places: Vec<(usize, usize, SocketAddr)> = Vec::new();
         let mut opened: Vec<(usize, usize, SocketAddr, Opened)> = Vec::new();
         let mut packets: Vec<(usize, usize)> = Vec::new();
         let mut joiner = Joiner::default();
@@ -463,17 +483,21 @@ impl Tunnel {
             self.with(|d, now| {
                 for (at, len, from) in got.drain(..) {
                     if let Some(o) = d.prepare_from_network(&mut datagrams[at..at + len], from, now, &mut aside) {
-                        opening.push((at, len, from, o));
+                        opening.push(o);
+                        places.push((at, len, from));
                     }
                 }
             });
             aside.send(&sockets);
-            for (at, len, from, o) in opening.drain(..) {
+            let mut of = places.iter();
+            let messages = rooms(&mut datagrams, places.iter().map(|p| p.0)).zip(&places).map(|(room, p)| &mut room[..p.1]);
+            open_together(opening.drain(..).zip(messages), |o| {
                 // not authentic: as if it never came
-                if let Ok(o) = o.open(&mut datagrams[at..at + len]) {
+                if let (Some(&(at, len, from)), Ok(o)) = (of.next(), o) {
                     opened.push((at, len, from, o));
                 }
-            }
+            });
+            places.clear();
             if !opened.is_empty() {
                 self.with(|d, now| {
                     for (at, len, from, o) in opened.drain(..) {
