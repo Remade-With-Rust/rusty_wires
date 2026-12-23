@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom",
  "rusty_wires_conf",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rusty_wires_engine",
  "rusty_wires_tun",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_conf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64ct",
  "rusty_wires_engine",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rusty_wires_pq",
  "rusty_wires_proto",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_kernels"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake2",
  "chacha20",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_pq"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hkdf",
  "ml-kem",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chacha20poly1305",
  "rusty_wires_kernels",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_wires_tun"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
 ]

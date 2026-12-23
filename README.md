@@ -62,6 +62,20 @@ processor time, and the first ping 45 ms.
 
 Not measured yet: traffic a router passes on for others, which is what they are for.
 
+### What 0.2.1 changed
+
+| Encrypted and decrypted | 0.2.0 | 0.2.1 |
+|---|---|---|
+| A 1,420-byte packet on a Cortex-A53, cycles by a model of it | 24,900 | 18,800 |
+| A 1,420-byte packet on an i7-14650HX, instructions | 17,013 | 15,732 |
+
+- On 64-bit Arm the MAC is worked out beside the cipher, in the integer half of the processor.
+- Packets that arrive together go through the cipher together. On the i7, sixteen 52-byte packets took 182 ns each
+  instead of 296, and 160-byte ones 334 instead of 372 (best of 60 paired rounds). Larger ones gain nothing from it.
+
+**The Arm figure is from a model, not from a router**, and the router table above is older than all of this. A live
+tunnel on a busy desktop showed no difference: there the same program against itself varied by 13%.
+
 ### What 0.2.0 changed
 
 | Instructions on 64-bit Arm | 0.1.0 | 0.2.0 |
