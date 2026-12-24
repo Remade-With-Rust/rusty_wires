@@ -3,9 +3,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::sys;
@@ -15,6 +16,14 @@ use crate::sys;
 pub struct Tun {
     file: File,
     name: String,
+    asks: Mutex<Asks>,
+}
+
+/// Where to ask about the interface: a socket in its network namespace, and its number there.
+#[derive(Debug)]
+struct Asks {
+    socket: OwnedFd,
+    index: libc::c_int,
 }
 
 /// Frames that may wait to be read. One can be 64 KiB, so the kernel's own 500 is a long wait: on a
@@ -32,14 +41,16 @@ impl Tun {
             .open("/dev/net/tun")
             .map_err(|e| io::Error::new(e.kind(), format!("/dev/net/tun: {e} (is the tun driver there?)")))?;
         let name = sys::attach_tun(&file, name)?;
-        let tun = Self { file, name };
+        let socket = sys::any_socket()?;
+        let index = sys::index(&socket, &name)?;
+        let tun = Self { file, name, asks: Mutex::new(Asks { socket, index }) };
         tun.set_mtu(mtu)?;
         // a kernel that will not only makes a busy tunnel slower to answer
         let _ = sys::set_queue(&tun.name, QUEUE);
         Ok(tun)
     }
 
-    /// The interface's name.
+    /// The name the interface was made with.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -49,9 +60,18 @@ impl Tun {
         sys::set_mtu(&self.name, mtu)
     }
 
-    /// The interface's MTU now: anybody may change it.
+    /// The interface's MTU now: anybody may change it, and rename it, and move it to another network
+    /// namespace. To follow it there needs `CAP_SYS_ADMIN` and Linux 6.3 or so; without, an error.
     pub fn mtu(&self) -> io::Result<u32> {
-        sys::mtu(&self.name)
+        let name = sys::tun_name(&self.file)?;
+        let mut asks = self.asks.lock().unwrap_or_else(PoisonError::into_inner);
+        // its number can be another's where it went, so the name has to fit too
+        if !sys::name_of(&asks.socket, asks.index).is_ok_and(|n| n == name) {
+            let socket = sys::socket_beside(&self.file)?;
+            let index = sys::index(&socket, &name)?;
+            *asks = Asks { socket, index };
+        }
+        sys::mtu(&asks.socket, &name)
     }
 
     /// The next frame this host sends into the tunnel, for [`crate::offload::split`]: one packet or
@@ -196,6 +216,12 @@ impl Sockets {
 /// Wait until one of `fds` has something to read, or `at_most` has passed. Which have.
 pub fn wait<const N: usize>(fds: [Option<BorrowedFd<'_>>; N], at_most: Option<Duration>) -> io::Result<[bool; N]> {
     sys::poll(fds, at_most)
+}
+
+/// For a program that has to tidy up: from here on, SIGTERM, SIGINT and SIGHUP do not kill it but make this
+/// readable, for [`wait`]. Call it before starting threads.
+pub fn told_to_end() -> io::Result<OwnedFd> {
+    sys::told_to_end()
 }
 
 /// Whether an interface of that name exists.

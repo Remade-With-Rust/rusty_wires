@@ -26,7 +26,7 @@ use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len, open_tog
 use rusty_wires_engine::{Device, HEADROOM, Now, PostQuantum, Random, Sink};
 use rusty_wires_tun::offload::{Cut, Joiner, split};
 use rusty_wires_tun::offload;
-use rusty_wires_tun::{LONGEST, MOST, Sockets, Tun, interface_exists, wait};
+use rusty_wires_tun::{LONGEST, MOST, Sockets, Tun, interface_exists, told_to_end, wait};
 
 use crate::tool::CONTROL_DIR;
 
@@ -254,7 +254,7 @@ struct Engine {
     alarm: Option<Duration>,
 }
 
-/// Run `name` until its interface is deleted.
+/// Run `name` until its interface is deleted, or a signal says so.
 pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
     if interface_exists(name) {
         return Err(format!("there is already an interface {name}"));
@@ -262,6 +262,8 @@ pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
     let tun = Tun::create(name, DEFAULT_MTU).map_err(|e| format!("cannot make {name}: {e}"))?;
     let name = tun.name().to_owned();
     let sockets = Arc::new(Sockets::bind(0, 0).map_err(|e| format!("cannot open a UDP socket: {e}"))?);
+    // before there is a socket to leave behind
+    let ending = told_to_end().map_err(|e| format!("cannot start: {e}"))?;
     let control = Control::listen(&name).map_err(|e| format!("cannot listen in {CONTROL_DIR}: {e}"))?;
     let mut device = Device::new(System, DEFAULT_MTU as usize);
     device.set_post_quantum(policy);
@@ -285,7 +287,7 @@ pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
             thread::Builder::new().name(way.into()).spawn(move || work(&t)).map_err(|e| format!("cannot start a thread: {e}"))?;
         }
     }
-    t.serve(&control).map_err(|e| format!("{name}: {e}"))
+    t.serve(&control, ending.as_fd()).map_err(|e| format!("{name}: {e}"))
 }
 
 /// The parts of `bytes` that begin at `starts`, which ascend; each ends where the next begins.
@@ -339,7 +341,7 @@ impl Tunnel {
     }
 
     /// The first thread: timers and the control socket.
-    fn serve(&self, control: &Control) -> io::Result<()> {
+    fn serve(&self, control: &Control, ending: BorrowedFd<'_>) -> io::Result<()> {
         let mut aside = Aside::default();
         loop {
             if let Some(how) = lock(&self.end).take() {
@@ -353,7 +355,10 @@ impl Tunnel {
                 e.alarm.map(|at| at.saturating_sub(now.steady))
             };
             aside.send(&self.sockets());
-            let ready = wait([Some(self.bell.fd()), Some(control.listener.as_fd())], due)?;
+            let ready = wait([Some(self.bell.fd()), Some(control.listener.as_fd()), Some(ending)], due)?;
+            if ready[2] {
+                return Ok(());
+            }
             if ready[0] {
                 self.bell.heard();
             }

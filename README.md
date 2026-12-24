@@ -62,6 +62,14 @@ processor time, and the first ping 45 ms.
 
 Not measured yet: traffic a router passes on for others, which is what they are for.
 
+### What 0.2.2 fixed
+
+- A tunnel whose interface was moved to another network namespace made the kernel look for a driver once a second,
+  and packets could be lost while it did. It now makes no such requests.
+- A new MTU was not noticed once the interface had been moved or renamed. Now it is. To follow it into another
+  namespace takes `CAP_SYS_ADMIN` and Linux 6.3 or later; without them the tunnel keeps the MTU it knew.
+- A tunnel stopped by a signal left its control socket behind. It now takes it away.
+
 ### What 0.2.1 changed
 
 | Encrypted and decrypted | 0.2.0 | 0.2.1 |
@@ -73,8 +81,20 @@ Not measured yet: traffic a router passes on for others, which is what they are 
 - Packets that arrive together go through the cipher together. On the i7, sixteen 52-byte packets took 182 ns each
   instead of 296, and 160-byte ones 334 instead of 372 (best of 60 paired rounds). Larger ones gain nothing from it.
 
-**The Arm figure is from a model, not from a router**, and the router table above is older than all of this. A live
-tunnel on a busy desktop showed no difference: there the same program against itself varied by 13%.
+The Arm figure in the table is from a model. Measured on a router (the same Cortex-A53, Linux 6.12, 23 December 2026),
+with **both ends of the tunnel on that one router**, so not to be compared with the table of two routers above:
+
+| TCP, medians of four rounds | 0.2.1 | 0.2.0 | The kernel's WireGuard |
+|---|---|---|---|
+| One stream, Mbit/s | 501 | 461 | 402 |
+| Four streams, Mbit/s | 468 | 433 | 383 |
+| Cycles per 1,368 bytes, both ends and TCP included | 52,200 | 57,200 | 68,600 |
+
+**Packets sent one at a time gain nothing, and there the kernel is cheaper**: by about 1.16 times for 1,420-byte packets
+at 5,000 a second and 1.28 for 52-byte ones at 9,000. With both cores kept busy by the measuring itself, 0.2.1 lost 68
+and 218 of 280,000 in two runs, in bursts of a few milliseconds, 0.2.0 lost 178, and the kernel's none. Without that
+load nothing was lost. A live tunnel on a busy desktop showed no difference between 0.2.0 and 0.2.1: there the same program
+against itself varied by 13%.
 
 ### What 0.2.0 changed
 

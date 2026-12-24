@@ -46,13 +46,16 @@ pub(crate) fn attach_tun(file: &File, name: &str) -> io::Result<String> {
             break;
         }
     }
-    let len = r.ifr_name.iter().position(|c| *c == 0).unwrap_or(libc::IFNAMSIZ);
-    Ok(r.ifr_name[..len].iter().map(|c| *c as u8 as char).collect())
+    Ok(name_in(&r))
 }
 
-/// Any socket will do to ask about an interface.
-fn any_socket() -> io::Result<UdpSocket> {
-    UdpSocket::bind(("127.0.0.1", 0))
+/// Any socket will do to ask about an interface. It has no address: a network namespace whose loopback
+/// is down has none to give.
+pub(crate) fn any_socket() -> io::Result<OwnedFd> {
+    // SAFETY: socket takes three numbers.
+    let fd = check(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) })?;
+    // SAFETY: the kernel has just made this descriptor, for this program alone.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 pub(crate) fn set_mtu(name: &str, mtu: u32) -> io::Result<()> {
@@ -73,13 +76,86 @@ pub(crate) fn set_queue(name: &str, frames: u16) -> io::Result<()> {
     check(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCSIFTXQLEN as _, &mut r) }).map(drop)
 }
 
-pub(crate) fn mtu(name: &str) -> io::Result<u32> {
+fn name_in(r: &libc::ifreq) -> String {
+    let len = r.ifr_name.iter().position(|c| *c == 0).unwrap_or(libc::IFNAMSIZ);
+    r.ifr_name[..len].iter().map(|c| *c as u8 as char).collect()
+}
+
+/// What the interface at the other end of `file` is called now, in whatever network namespace it is.
+pub(crate) fn tun_name(file: &File) -> io::Result<String> {
+    // SAFETY: as in `request`.
+    let mut r: libc::ifreq = unsafe { mem::zeroed() };
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and TUNGETIFF writes one ifreq.
+    check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF as _, &mut r) })?;
+    Ok(name_in(&r))
+}
+
+/// A socket in the network namespace the interface at the other end of `file` is in now. Needs
+/// `CAP_SYS_ADMIN` if that is not this program's own, and Linux 6.3 or so.
+pub(crate) fn socket_beside(file: &File) -> io::Result<OwnedFd> {
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and TUNGETDEVNETNS takes nothing.
+    let ns = check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETDEVNETNS as _) })?;
+    // SAFETY: the kernel has just made this descriptor, for this program alone.
+    let ns = unsafe { OwnedFd::from_raw_fd(ns) };
+    // a thread that ends here: the rest of the program stays where it is
+    let there = std::thread::Builder::new().name("beside".into()).spawn(move || {
+        // SAFETY: the descriptor is open, and only this thread changes its namespace.
+        check(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) })?;
+        any_socket()
+    })?;
+    there.join().unwrap_or_else(|_| Err(io::ErrorKind::Other.into()))
+}
+
+/// The number of the interface `name` where `s` is.
+pub(crate) fn index(s: &OwnedFd, name: &str) -> io::Result<libc::c_int> {
     let mut r = request(name)?;
-    let s = any_socket()?;
-    // SAFETY: the socket is open here, and SIOCGIFMTU writes one ifreq.
+    // SAFETY: the socket is open while borrowed, and SIOCGIFINDEX writes one ifreq.
+    check(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCGIFINDEX as _, &mut r) })?;
+    // SAFETY: after a successful SIOCGIFINDEX the kernel has written the union's `ifru_ifindex`.
+    Ok(unsafe { r.ifr_ifru.ifru_ifindex })
+}
+
+/// What interface `index` is called where `s` is. The one question that costs nothing if there is none:
+/// asked for a name it does not have, the kernel starts `modprobe` to find a driver, and the caller waits.
+pub(crate) fn name_of(s: &OwnedFd, index: libc::c_int) -> io::Result<String> {
+    // SAFETY: as in `request`.
+    let mut r: libc::ifreq = unsafe { mem::zeroed() };
+    r.ifr_ifru.ifru_ifindex = index;
+    // SAFETY: the socket is open while borrowed, and SIOCGIFNAME reads and writes one ifreq.
+    check(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCGIFNAME as _, &mut r) })?;
+    Ok(name_in(&r))
+}
+
+/// The MTU of interface `name` where `s` is.
+pub(crate) fn mtu(s: &OwnedFd, name: &str) -> io::Result<u32> {
+    let mut r = request(name)?;
+    // SAFETY: the socket is open while borrowed, and SIOCGIFMTU writes one ifreq.
     check(unsafe { libc::ioctl(s.as_raw_fd(), libc::SIOCGIFMTU as _, &mut r) })?;
     // SAFETY: after a successful SIOCGIFMTU the kernel has written the union's `ifru_mtu`.
     Ok(unsafe { r.ifr_ifru.ifru_mtu } as u32)
+}
+
+/// From here on, being told to end (SIGTERM, SIGINT, SIGHUP) makes this descriptor readable instead. For
+/// this thread and those it starts later.
+pub(crate) fn told_to_end() -> io::Result<OwnedFd> {
+    // SAFETY: sigset_t is plain C data, and sigemptyset sets all of it.
+    let mut set: libc::sigset_t = unsafe { mem::zeroed() };
+    // SAFETY: the set is a live one, and the signals are real.
+    unsafe {
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, s);
+        }
+    }
+    // SAFETY: the set is live, and the old one is not asked for. It returns the error itself.
+    let e = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    if e != 0 {
+        return Err(io::Error::from_raw_os_error(e));
+    }
+    // SAFETY: the set is live, and -1 asks for a new descriptor.
+    let fd = check(unsafe { libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) })?;
+    // SAFETY: the kernel has just made this descriptor, for this program alone.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Set an integer socket option.
