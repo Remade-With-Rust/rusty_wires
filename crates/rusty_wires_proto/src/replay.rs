@@ -1,10 +1,11 @@
 //! Which counters were seen: a sliding bitmap (RFC 6479), so packets may arrive out of order and
 //! none is taken twice.
 
-const WORDS: usize = 32;
+const WORDS: usize = 128;
 const BITS: u64 = 64;
 
-/// A window over the last 1,984 counters (one word of the ring is always being cleared).
+/// A window over the last 8,128 counters (one word of the ring is always being cleared): four cores may each
+/// hold a batch of small packets, and take them in any order.
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
     /// One past the highest counter taken; 0 for none yet.
@@ -95,7 +96,7 @@ mod tests {
             x ^= x << 17;
             let c = match x % 100 {
                 0 => i + x / 100 % 5_000, // a jump
-                _ => (i + x / 100 % 300).saturating_sub(x / 7 % 2_500),
+                _ => (i + x / 100 % 300).saturating_sub(x / 7 % 10_000),
             };
             let too_old = high.is_some_and(|h| h >= c && h - c >= ReplayWindow::SIZE);
             let expect = !too_old && !all.contains(&c);

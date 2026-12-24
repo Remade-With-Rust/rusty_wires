@@ -26,7 +26,7 @@ It is experimental, and being validated as the connection tool for the MATA WiFi
 | R3 tunnel | peers, timers, rekeying, roaming; a Linux tunnel device; a command line | a real kernel WireGuard and rusty_wires carry traffic to each other, on real routers | live against the kernel's WireGuard on one x86-64 machine and between two routers (17 December 2026); roaming and loss on the routers are open |
 | R4 speed | batched packets, several cores | throughput beside the kernel's on the same hardware, same tool, same sitting | on the routers one stream is level, four are received at the kernel's speed and sent at 79% of it; fewer, larger reads from the interface are next |
 | R5 post-quantum | key agreement and rotation | two peers rotate with no lost packet; a peer without the key gets nothing | done in simulated time and live on x86-64 and between two routers (17 December 2026) |
-| R6 hardening | fuzzing, constant-time review, outside review | no crash or hang on hostile input; findings closed | open |
+| R6 hardening | fuzzing, constant-time review, outside review | no crash or hang on hostile input; findings closed | first review of our own done, its findings closed in 0.2.3 (24 December 2026); fuzzing and the outside review are open |
 
 ## The number to beat
 

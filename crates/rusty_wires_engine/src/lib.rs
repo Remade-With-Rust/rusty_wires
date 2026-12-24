@@ -14,7 +14,7 @@ mod peer;
 mod quantum;
 mod routes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -100,6 +100,12 @@ impl Hasher for IndexHasher {
     }
 }
 
+/// The least that tells two stamps apart: what is left of a stamp's precision.
+const STAMP_STEP: Duration = Duration::from_nanos(1 << 24);
+
+/// How long the marks of our own messages are used before they are noted again.
+const NOTED: u64 = 100;
+
 /// The largest packet a tunnel carries.
 pub const MAX_PACKET: usize = 65_535 - TRANSPORT_OVERHEAD;
 
@@ -116,6 +122,9 @@ pub struct Device<R> {
     post_quantum: PostQuantum,
     cookies: (CookieSecret, u64),
     load: Load,
+    /// What marks a message of ours to a peer: where it goes and the session's index there. Noted a while
+    /// ago; when to do so again.
+    ours: (HashSet<(IpAddr, u16, u32)>, u64),
     buffer: Vec<u8>,
     jitter: Jitter,
     /// No peer has anything due before this.
@@ -137,6 +146,7 @@ impl<R: Random> Device<R> {
             post_quantum: PostQuantum::default(),
             cookies: (secret, 0),
             load: Load::default(),
+            ours: (HashSet::new(), 0),
             buffer: vec![0; HEADROOM + MAX_PACKET + TAILROOM],
             jitter: Jitter { drawn: [0; 64], used: 64 },
             soonest: u64::MAX,
@@ -172,13 +182,22 @@ impl<R: Random> Device<R> {
         if let Some(key) = &update.private_key {
             self.set_identity(key.clone());
         }
+        // a peer that is replaced by itself is still the one whose handshakes were taken
+        let mut stamps = Vec::new();
         if update.replace_peers {
+            stamps = self.peers.iter().flatten().map(|p| (p.key, p.last_stamp, p.stamped)).collect();
             for id in 0..self.peers.len() {
                 self.remove(id);
             }
         }
         for u in &update.peers {
             self.apply_peer(u, now, sink);
+            if let Some((_, last, stamped)) = stamps.iter().find(|s| s.0 == u.key)
+                && let Some(p) = self.by_key.get(&u.key).and_then(|id| self.peers[*id].as_mut())
+            {
+                p.last_stamp = p.last_stamp.max(*last);
+                p.stamped = p.stamped.max(*stamped);
+            }
         }
     }
 
@@ -292,7 +311,7 @@ impl<R: Random> Device<R> {
     pub fn from_tunnel_in_place(&mut self, room: &mut [u8], len: usize, now: Now, sink: &mut impl Sink) {
         let Some(packet) = room.get(HEADROOM..HEADROOM + len).filter(|_| len <= MAX_PACKET) else { return };
         let Some(to) = destination(packet) else { return };
-        let Some(id) = self.routes.find(to) else { return };
+        let Some(id) = self.routes.find(to).filter(|_| !self.is_ours(packet, to, now)) else { return };
         let Some(p) = self.peers[id].as_mut() else { return };
         if p.waiting.is_empty() && p.can_send(ms(now)) && !p.holds(ms(now)) {
             self.send(id, room, len, now, sink);
@@ -307,7 +326,8 @@ impl<R: Random> Device<R> {
     /// this goes on: for `packet`, where its message goes and what seals it. None if it cannot go now;
     /// if it can later, it was kept.
     pub fn prepare_from_tunnel(&mut self, packet: &[u8], now: Now, sink: &mut impl Sink) -> Option<(SocketAddr, Sealing)> {
-        let id = self.routes.find(destination(packet).filter(|_| packet.len() <= MAX_PACKET)?)?;
+        let to = destination(packet).filter(|_| packet.len() <= MAX_PACKET)?;
+        let id = self.routes.find(to).filter(|_| !self.is_ours(packet, to, now))?;
         let p = self.peers[id].as_mut()?;
         if !p.waiting.is_empty() || !p.can_send(ms(now)) || p.holds(ms(now)) {
             p.wait(packet);
@@ -319,6 +339,22 @@ impl<R: Random> Device<R> {
         self.sent(id, true, proto::datagram_len(packet.len(), self.mtu), now);
         self.keep_key_fresh(id, now, sink);
         Some((to, sealing))
+    }
+
+    /// Whether a packet from this host, to `to`, is a message this tunnel sent itself: a peer is said to be
+    /// at an address that only the tunnel leads to. Carried, it would come back, by way of one peer or
+    /// several, and grow each time.
+    fn is_ours(&mut self, packet: &[u8], to: IpAddr, now: Now) -> bool {
+        let Some((port, index)) = message_inside(packet) else { return false };
+        if ms(now) >= self.ours.1 {
+            self.ours.0.clear();
+            for p in self.peers.iter().flatten() {
+                let Some(at) = p.endpoint else { continue };
+                self.ours.0.extend([&p.current, &p.previous].into_iter().flatten().map(|l| (at.ip(), at.port(), l.session.their_index())));
+            }
+            self.ours.1 = ms(now) + NOTED;
+        }
+        self.ours.0.contains(&(to, port, index))
     }
 
     /// Run `f` on a copy of `packet` with room to seal it.
@@ -340,6 +376,8 @@ impl<R: Random> Device<R> {
         match kind(datagram) {
             Some(Kind::Transport) => self.transport(datagram, from, now, sink),
             Some(Kind::CookieReply) => self.cookie(datagram, now),
+            // nobody asked: not even a sign of load
+            Some(Kind::Response) if !self.awaits(datagram) => {}
             Some(k @ (Kind::Initiation | Kind::Response)) => {
                 if self.admit(datagram, from, now, sink) {
                     if k == Kind::Initiation { self.initiation(datagram, from, now, sink) } else { self.response(datagram, from, now, sink) }
@@ -375,6 +413,13 @@ impl<R: Random> Device<R> {
     fn session_of(&self, datagram: &[u8]) -> Option<(PeerId, u32)> {
         let index = u32::from_le_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
         Some((*self.by_index.get(&index)?, index))
+    }
+
+    /// Whether a response names a handshake that waits for one.
+    fn awaits(&self, response: &[u8]) -> bool {
+        let index = u32::from_le_bytes([response[8], response[9], response[10], response[11]]);
+        let peer = self.by_index.get(&index).and_then(|id| self.peers[*id].as_ref());
+        peer.and_then(|p| p.handshake.as_ref()).is_some_and(|h| h.state.index() == index)
     }
 
     /// When [`Self::tick`] is next needed, on the steady clock. It may turn out to have nothing to do.
@@ -486,13 +531,16 @@ impl<R: Random> Device<R> {
         let mut m = [0; INITIATION_LEN];
         // like other implementations, the stamp does not give the clock away to the nanosecond
         // and what is left of it says which post-quantum key this side has, if it makes them
-        let stamp = Timestamp::from_unix(now.unix.as_secs(), now.unix.subsec_nanos() & !0xff_ffff | p.quantum.hint());
+        let unix = now.unix.max(p.stamped + STAMP_STEP);
+        p.stamped = Duration::new(unix.as_secs(), unix.subsec_nanos() & !0xff_ffff);
+        let stamp = Timestamp::from_unix(p.stamped.as_secs(), p.stamped.subsec_nanos() | p.quantum.hint());
         let made = Initiator::start(me, known, &p.psk(None), ephemeral, index, stamp, &mut m).and_then(|state| Ok((state, seal_macs(&mut m, known, &p.cookie)?)));
         let Ok((state, mac1)) = made else {
             self.by_index.remove(&index);
             return;
         };
-        p.handshake = Some(Sent { state, mac1 });
+        p.handshake = Some(Sent { state });
+        p.said = Some((index, mac1));
         p.sent_something(t);
         p.sent += m.len() as u64;
         p.timers.retransmit = p.timers.at(t + peer::REKEY_TIMEOUT + jitter);
@@ -585,7 +633,7 @@ impl<R: Random> Device<R> {
             return true;
         }
         if proof == MacCheck::AndItsAddress {
-            return self.load.allow(from.ip(), t);
+            return self.load.allow(from.ip(), t, || self.peers.iter().flatten().map(|p| p.endpoint.map(|e| e.ip())));
         }
         let mut reply = [0; COOKIE_REPLY_LEN];
         let nonce = bytes(&mut self.random);
@@ -612,7 +660,9 @@ impl<R: Random> Device<R> {
         }
         p.last_stamp = Some(got.timestamp);
         p.answered_at = Some(t);
-        p.heard(t, from, m.len());
+        // it may be a recording, sent from anywhere: the peer has moved once a packet comes from there
+        let at = p.endpoint.unwrap_or(from);
+        p.heard(t, at, m.len());
         // it wants a session too: ours, if one was on its way, is not needed
         let old = [p.handshake.take().map(|h| h.state.index()), p.next.take().map(|l| l.session.index()), p.previous.take().map(|l| l.session.index())];
         for i in old.into_iter().flatten() {
@@ -626,11 +676,12 @@ impl<R: Random> Device<R> {
         let key = p.quantum.heard(u32::from_be_bytes([0, a, b, c]));
         let Some(known) = p.known.as_ref() else { return };
         let mut reply = [0; RESPONSE_LEN];
-        let made = got.respond(&p.psk(key.as_ref()), ephemeral, index, &mut reply).and_then(|keys| seal_macs(&mut reply, known, &p.cookie).map(|_| keys));
-        let Ok(keys) = made else {
+        let made = got.respond(&p.psk(key.as_ref()), ephemeral, index, &mut reply).and_then(|keys| Ok((keys, seal_macs(&mut reply, known, &p.cookie)?)));
+        let Ok((keys, mac1)) = made else {
             self.by_index.remove(&index);
             return;
         };
+        p.said = Some((index, mac1));
         p.next = Some(Live::new(keys, t, false, key));
         p.timers.forget = p.timers.at(t + peer::FORGET_AFTER);
         p.sent_something(t);
@@ -724,18 +775,21 @@ impl<R: Random> Device<R> {
         let before = p.session(index).and_then(|l| l.quantum.clone());
         let protected = p.current.as_ref().is_some_and(|l| l.quantum.is_some());
         match step {
+            // one that was held up on the way: what it was for is settled
+            Step::Offer if p.current.as_ref().is_none_or(|l| l.session.index() != index) => return,
             Step::Offer => {
                 let again = p.quantum.answered.as_ref().filter(|a| a.0 == round).map(|a| a.1);
                 let reply = if let Some(reply) = again {
                     reply
                 } else {
-                    if p.quantum.answered.as_ref().is_some_and(|a| t < a.2 + quantum::ANSWER_EVERY) {
+                    if p.quantum.answered_at.is_some_and(|at| t < at + quantum::ANSWER_EVERY) {
                         return;
                     }
+                    p.quantum.answered_at = Some(t);
                     let between = Between { offers: &p.key.0, answers: &me.0, before: before.as_ref() };
                     let Ok((reply, key)) = rusty_wires_pq::answer(&message, between, &mut |b: &mut [u8]| self.random.fill(b)) else { return };
-                    p.quantum.next = Some(key);
-                    p.quantum.answered = Some(Box::new((round, reply, t)));
+                    (p.quantum.next, p.quantum.sure) = (Some(key), false);
+                    p.quantum.answered = Some(Box::new((round, reply)));
                     p.quantum.answers(protected, t);
                     reply
                 };
@@ -745,7 +799,7 @@ impl<R: Random> Device<R> {
                 let Some(w) = p.quantum.offer.take_if(|w| w.round == round) else { return };
                 let between = Between { offers: &me.0, answers: &p.key.0, before: w.before.as_ref() };
                 let Ok(key) = w.offer.finish(&message, between) else { return };
-                p.quantum.next = Some(key);
+                (p.quantum.next, p.quantum.sure) = (Some(key), true);
                 p.quantum.answers(protected, t);
                 // a tunnel that is protected already takes the new key when its session is due
                 p.quantum.upgrade = !protected;
@@ -758,8 +812,7 @@ impl<R: Random> Device<R> {
     fn quantum_due(&mut self, id: PeerId, now: Now, sink: &mut impl Sink) {
         let t = ms(now);
         let Some(p) = self.peers[id].as_mut() else { return };
-        if p.quantum.upgrade && p.initiated_at.is_none_or(|at| t >= at + quantum::SPACING) {
-            p.quantum.upgrade = false;
+        if p.quantum.upgrade_now(t, p.initiated_at) {
             p.initiated_at = None;
             p.attempts = 0;
             self.initiate(id, now, sink);
@@ -780,8 +833,8 @@ impl<R: Random> Device<R> {
         let Ok(m) = <&[u8; COOKIE_REPLY_LEN]>::try_from(m) else { return };
         let index = u32::from_le_bytes([m[4], m[5], m[6], m[7]]);
         let Some(p) = self.by_index.get(&index).and_then(|id| self.peers[*id].as_mut()) else { return };
-        let Some(h) = p.handshake.as_ref() else { return };
-        if open_cookie_reply(m, &p.key, h.state.index(), &h.mac1, &mut p.cookie).is_ok() {
+        let Some((said, mac1)) = p.said else { return };
+        if open_cookie_reply(m, &p.key, said, &mac1, &mut p.cookie).is_ok() {
             p.cookie_at = ms(now);
         }
     }
@@ -809,6 +862,11 @@ impl<R: Random> Device<R> {
             let old = core::mem::replace(&mut p.previous, p.current.take());
             p.current = p.next.take();
             p.handshake_done(now);
+            // one of our own that crossed the peer's is not needed: its late answer would replace this session,
+            // and with it a key agreed meanwhile
+            if let Some(h) = p.handshake.take() {
+                self.by_index.remove(&h.state.index());
+            }
             let key = p.current.as_ref().and_then(|l| l.quantum.clone());
             p.quantum.in_use(key.as_ref(), t);
             p.arm(t);
@@ -887,6 +945,19 @@ fn v4(p: &[u8], at: usize) -> Option<IpAddr> {
 
 fn v6(p: &[u8], at: usize) -> Option<IpAddr> {
     p.get(at..)?.first_chunk::<16>().map(|a| IpAddr::from(*a))
+}
+
+/// The port that a packet with a WireGuard message inside goes to, and the index the message names.
+fn message_inside(p: &[u8]) -> Option<(u16, u32)> {
+    let udp = match p.first()? >> 4 {
+        4 if *p.get(9)? == 17 && [p[6] & 0x1f, p[7]] == [0, 0] => usize::from(p[0] & 15) * 4,
+        6 if *p.get(6)? == 17 => 40,
+        // the first of several fragments
+        6 if p[6] == 44 && *p.get(40)? == 17 && [*p.get(42)?, *p.get(43)? & 0xf8] == [0, 0] => 48,
+        _ => return None,
+    };
+    let h = p.get(udp..)?.first_chunk::<16>()?;
+    (h[8..12] == [4, 0, 0, 0]).then(|| (u16::from_be_bytes([h[2], h[3]]), u32::from_le_bytes([h[12], h[13], h[14], h[15]])))
 }
 
 /// Where an IP packet goes to.

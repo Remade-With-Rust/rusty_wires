@@ -55,6 +55,11 @@ impl Session {
         self.ours
     }
 
+    /// The peer's index for this session, which every message to it names.
+    pub fn their_index(&self) -> u32 {
+        self.theirs
+    }
+
     /// Pretend that many messages were sealed (to reach any counter in a test).
     #[cfg(test)]
     pub(crate) fn set_sent(&mut self, sent: u64) {

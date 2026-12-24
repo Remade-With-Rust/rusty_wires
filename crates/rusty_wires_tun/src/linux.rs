@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -100,8 +100,8 @@ pub struct Sockets {
     v6: Option<UdpSocket>,
     port: u16,
     mark: AtomicU32,
-    /// Whether the kernel cuts a run of datagrams for us. Found out by trying.
-    cuts: AtomicBool,
+    /// How many runs to cut ourselves before the kernel is asked again to. Found out by trying.
+    uncut: AtomicU32,
 }
 
 /// What one call received.
@@ -119,6 +119,11 @@ pub struct Received {
 pub const MOST: usize = 64;
 /// See [`MOST`].
 pub const LONGEST: usize = 65_507;
+
+/// After the kernel refused a run, for which there can be many reasons, some of them only one peer's.
+const TRY_AGAIN: u32 = 1_000;
+/// It does not know how.
+const NEVER: u32 = u32::MAX;
 
 /// How much each socket may hold for us, when we are slow or the other side is fast.
 const SOCKET_BUFFER: i32 = 4 << 20;
@@ -139,12 +144,13 @@ impl Sockets {
                 Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries > 0 => continue,
                 Err(e) => return Err(e),
             };
-            let s = Self { v4, v6, port, mark: AtomicU32::new(0), cuts: AtomicBool::new(true) };
+            let s = Self { v4, v6, port, mark: AtomicU32::new(0), uncut: AtomicU32::new(0) };
             for socket in s.each() {
                 socket.set_nonblocking(true)?;
                 sys::enlarge_buffers(socket, SOCKET_BUFFER);
                 sys::join_received(socket);
             }
+            sys::ignore_path_mtu(&s.v4);
             s.set_mark(mark)?;
             return Ok(s);
         }
@@ -183,11 +189,20 @@ impl Sockets {
             SocketAddr::V4(_) => &self.v4,
             SocketAddr::V6(_) => self.v6.as_ref().ok_or(io::ErrorKind::Unsupported)?,
         };
-        if datagrams.len() > each && self.cuts.load(Relaxed) {
-            match sys::send_run(socket, to, datagrams, each) {
-                // an old kernel, or a network card that cannot: one at a time then, from now on
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT)) => self.cuts.store(false, Relaxed),
-                done => return done,
+        if datagrams.len() > each {
+            match self.uncut.load(Relaxed) {
+                0 => match sys::send_run(socket, to, datagrams, each).map_err(|e| (e.raw_os_error(), e)) {
+                    // these datagrams are too long for the way there: each may still go, in fragments
+                    Err((Some(libc::EMSGSIZE), _)) => {}
+                    // a network card that cannot, or something about this address
+                    Err((Some(libc::EIO | libc::EINVAL), _)) => self.uncut.store(TRY_AGAIN, Relaxed),
+                    // an old kernel
+                    Err((Some(libc::ENOPROTOOPT), _)) => self.uncut.store(NEVER, Relaxed),
+                    done => return done.map_err(|(_, e)| e),
+                },
+                NEVER => {}
+                // two threads at once may count one for both
+                n => self.uncut.store(n - 1, Relaxed),
             }
         }
         // one refused says nothing of the next

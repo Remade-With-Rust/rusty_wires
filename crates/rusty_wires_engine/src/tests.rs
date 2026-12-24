@@ -734,3 +734,299 @@ fn a_configured_preshared_key_still_decides() {
     w.after(10);
     assert_eq!((w.numbers(1), w.protected()), (vec![1], [true; 2]));
 }
+
+// What somebody could try.
+
+/// Forged handshakes to node `i` from addresses that are nobody's, by one who knows its public key.
+fn forge(w: &mut World, i: usize, round: u8, count: u32) {
+    let stranger = Identity::new(SecretKey::from_bytes([200; 32]));
+    let to = stranger.know(key(i as u8).public());
+    for n in 0..count {
+        let (mut m, mut eph) = ([0; INITIATION_LEN], [round; 32]);
+        eph[..4].copy_from_slice(&n.to_le_bytes());
+        Initiator::start(&stranger, &to, &proto::Psk::NONE, SecretKey::from_bytes(eph), n, Timestamp::default(), &mut m).unwrap();
+        seal_macs(&mut m, &to, &proto::CookieJar::default()).unwrap();
+        let from = SocketAddr::from(([203, 0, (n >> 8) as u8, n as u8], 1_000));
+        w.on(i, |d, now, out| d.from_network(&mut m, from, now, out));
+    }
+}
+
+#[test]
+fn the_side_that_is_flooded_can_still_reach_out() {
+    let mut w = World::pair();
+    forge(&mut w, 0, 1, 200);
+    w.send(0, 1);
+    // its peer's answers are asked for proof too, and the peer has to understand that
+    for round in 2..24 {
+        w.run(w.now + 500);
+        forge(&mut w, 0, round, 200);
+    }
+    assert_eq!(w.numbers(1), [1]);
+}
+
+#[test]
+fn an_answer_nobody_asked_for_is_no_sign_of_load() {
+    let mut w = World::pair();
+    let stranger = Identity::new(SecretKey::from_bytes([200; 32]));
+    let to = stranger.know(key(1).public());
+    for n in 0..1_000u32 {
+        let mut m = [0; RESPONSE_LEN];
+        m[0] = 2;
+        m[8..12].copy_from_slice(&n.to_le_bytes());
+        seal_macs(&mut m, &to, &proto::CookieJar::default()).unwrap();
+        w.on(1, |d, now, out| d.from_network(&mut m, "203.0.113.9:1".parse().unwrap(), now, out));
+    }
+    assert_eq!(w.count(1, Kind::CookieReply, 0), 0);
+    w.send(0, 1);
+    w.after(1);
+    assert_eq!(w.numbers(1), [1], "at the first try");
+}
+
+#[test]
+fn a_recorded_handshake_moves_nobody_even_after_the_peers_are_set_again() {
+    let mut w = World::pair();
+    let mut first = Out::default();
+    let now = w.clock();
+    w.nodes[0].dev.from_tunnel(&packet(1, 2, 1), now, &mut first);
+    let init = first.network.remove(0).1;
+    let (real, thief) = (w.nodes[0].at, "203.0.113.66:9".parse::<SocketAddr>().unwrap());
+    let at = |w: &World| w.nodes[1].dev.status().next().unwrap().endpoint;
+    let peer = || PeerUpdate { endpoint: Some(real), preshared_key: Some([9; 32]), ..PeerUpdate::new(key(0).public()) };
+    // never seen, so it is answered; but the peer is still where it was
+    w.change(1, peer());
+    w.on(1, |d, now, out| d.from_network(&mut init.clone(), thief, now, out));
+    assert_eq!((w.count(1, Kind::Response, 0), at(&w)), (1, Some(real)));
+    w.now += 1_000;
+    w.on(1, |d, now, out| d.apply(&Update { replace_peers: true, peers: vec![peer()], ..Default::default() }, now, out));
+    w.on(1, |d, now, out| d.from_network(&mut init.clone(), thief, now, out));
+    assert_eq!((w.count(1, Kind::Response, 0), at(&w)), (1, Some(real)), "and not twice");
+}
+
+#[test]
+fn a_peer_at_port_zero_stays_where_it_was() {
+    let mut w = World::pair();
+    w.send(0, 1);
+    w.after(1);
+    let real = w.nodes[0].at;
+    w.nodes[0].at = "192.0.2.1:0".parse().unwrap();
+    w.send(0, 2);
+    w.after(1);
+    assert_eq!(w.numbers(1), [1, 2]);
+    assert_eq!(w.nodes[1].dev.status().next().unwrap().endpoint, Some(real));
+}
+
+/// `m` as an IPv4 packet of this host's, to the address and port it is for.
+fn wrap(m: &[u8], to: SocketAddr) -> Vec<u8> {
+    let IpAddr::V4(ip) = to.ip() else { panic!("IPv4 only") };
+    let mut p = vec![0; 28];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(28 + m.len() as u16).to_be_bytes());
+    p[9] = 17;
+    p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+    p[16..20].copy_from_slice(&ip.octets());
+    p[20..24].copy_from_slice(&[0xca, 0x6c, (to.port() >> 8) as u8, to.port() as u8]);
+    p.extend_from_slice(m);
+    p
+}
+
+#[test]
+fn a_tunnel_does_not_carry_its_own_datagrams() {
+    // a second peer for the first node
+    let mut w = World::pair();
+    let mut dev = Device::new(Dice(102), 1420);
+    dev.set_post_quantum(PostQuantum::Off);
+    let first = PeerUpdate { allowed_ips: vec!["10.0.0.1/32".parse().unwrap()], ..PeerUpdate::new(key(0).public()) };
+    dev.apply(&Update { private_key: Some(Some(key(2))), peers: vec![first], ..Default::default() }, w.clock(), &mut Out::default());
+    w.nodes.push(Node { dev, at: "192.0.2.3:51820".parse().unwrap(), got: vec![] });
+    w.change(0, PeerUpdate { endpoint: Some(w.nodes[2].at), allowed_ips: vec!["10.0.0.3/32".parse().unwrap()], ..PeerUpdate::new(key(2).public()) });
+    let say = |w: &mut World| {
+        for to in [2, 3] {
+            w.on(0, |d, now, out| d.from_tunnel(&packet(1, to, 1), now, out));
+            w.after(1);
+            w.on(usize::from(to) - 1, |d, now, out| d.from_tunnel(&packet(to, 1, 1), now, out));
+            w.after(1);
+        }
+    };
+    say(&mut w);
+    assert_eq!(w.nodes[0].got.len(), 2);
+    // each says it is where its own address is, or the other's
+    for at in [["10.0.0.2", "10.0.0.3"], ["10.0.0.3", "10.0.0.2"]] {
+        for (i, ip) in at.iter().enumerate() {
+            w.nodes[i + 1].at = format!("{ip}:51820").parse().unwrap();
+        }
+        say(&mut w);
+        for apart in [false, true] {
+            let mut p = packet(1, 2, 1);
+            let mut rounds = 0;
+            loop {
+                let (mut out, now) = (Out::default(), w.clock());
+                let d = &mut w.nodes[0].dev;
+                if apart { seal_apart(d, &p, now, &mut out) } else { d.from_tunnel(&p, now, &mut out) }
+                let Some((to, m)) = out.network.pop() else { break };
+                (p, rounds) = (wrap(&m, to), rounds + 1);
+                assert!(rounds < 5, "{at:?}: round and round");
+            }
+            assert_eq!(rounds, 1, "the packet goes out, and its datagram does not come round");
+        }
+    }
+    // somebody else's tunnel, to the same address and port
+    let (to, before) = (w.nodes[1].at, w.log.len());
+    let mut other = vec![0x55; 96];
+    other[..4].copy_from_slice(&[4, 0, 0, 0]);
+    w.on(0, |d, now, out| d.from_tunnel(&wrap(&other, to), now, out));
+    assert_eq!(w.log.len(), before + 1, "is not ours, and is carried");
+}
+
+#[test]
+fn a_clock_that_is_set_back_does_not_end_the_tunnel() {
+    let mut w = World::pair();
+    w.send(0, 1);
+    w.after(1);
+    // an hour ahead for one handshake, and right again for the next
+    for (ahead, n) in [(3_600, 2), (0, 3)] {
+        w.after(200);
+        let p = packet(1, 2, n);
+        w.on(0, |d, now, out| d.from_tunnel(&p, Now { unix: now.unix + Duration::from_secs(ahead), ..now }, out));
+        w.after(1);
+    }
+    assert_eq!(w.numbers(1), [1, 2, 3]);
+}
+
+#[test]
+fn a_new_session_buys_no_new_answer() {
+    let mut q = quantum::Quantum { answered_at: Some(5_000), ..Default::default() };
+    q.in_use(None, 5_020);
+    q.forget();
+    assert_eq!(q.answered_at, Some(5_000));
+}
+
+#[test]
+fn a_peer_that_agrees_and_then_forgets_is_not_followed_round_and_round() {
+    let mut q = quantum::Quantum::default();
+    let (mut now, mut rounds) = (1_000_000, Vec::new());
+    while now < 1_600_000 {
+        q.upgrade = true;
+        if q.upgrade_now(now, None) {
+            rounds.push(now);
+            q.in_use(None, now);
+        }
+        now += 20;
+    }
+    assert_eq!(rounds.windows(2).map(|w| (w[1] - w[0]) / 1_000).take(5).collect::<Vec<_>>(), [5, 10, 20, 40, 60]);
+}
+
+#[test]
+fn only_a_key_the_other_side_surely_has_is_named_before_the_one_in_use() {
+    let mut dice = Dice(5);
+    let mut key = |other: u8| {
+        let mut random = |b: &mut [u8]| dice.fill(b);
+        let offer = Offer::new(&mut random);
+        rusty_wires_pq::answer(offer.message(), Between { offers: &[other; 32], answers: &[0; 32], before: None }, &mut random).unwrap().1
+    };
+    let (used, new) = (key(1), key(2));
+    let mut q = quantum::Quantum { current: Some(used.clone()), next: Some(new.clone()), ..Default::default() };
+    assert_eq!(q.hint(), used.name(), "our answer may be lost");
+    q.sure = true;
+    assert_eq!(q.hint(), new.name());
+    // and a name we don't know is not a stranger's clock
+    assert!(q.heard(1).is_none() && q.speaks == Speaks::Yes);
+    let mut other = quantum::Quantum { speaks: Speaks::No, ..Default::default() };
+    assert!(other.heard(0x12_3456).is_none() && other.speaks == Speaks::No);
+}
+
+#[test]
+fn a_peer_that_moved_and_then_makes_a_new_session_is_followed() {
+    let mut w = World::pair();
+    w.send(0, 1);
+    w.after(200);
+    // nothing is left of the first session, so what comes from the new address is a handshake
+    w.nodes[0].at = "198.51.100.4:7000".parse().unwrap();
+    w.send(0, 2);
+    w.after(1);
+    w.send(1, 3);
+    w.after(1);
+    assert_eq!((w.numbers(1), w.numbers(0)), (vec![1, 2], vec![3]));
+    assert_eq!(w.nodes[1].dev.status().next().unwrap().endpoint, Some(w.nodes[0].at));
+}
+
+#[test]
+fn an_offer_held_back_until_a_key_is_agreed_changes_nothing() {
+    let mut w = World::with([PostQuantum::Prefer; 2]);
+    w.send(0, 1);
+    let to = w.nodes[1].at;
+    let mut held = Vec::new();
+    while held.len() < 2 {
+        w.run(w.now + 1);
+        held.extend(w.air.extract_if(.., |_, a| a.0 == to && a.2.len() > 300).map(|(_, a)| a));
+        assert!(w.now < 5_000, "no offer seen");
+    }
+    w.after(2);
+    let quantum = |w: &World| w.nodes[1].dev.peers.iter().flatten().map(|p| (p.quantum.current.is_some(), p.quantum.next.is_some())).next().unwrap();
+    assert_eq!((w.numbers(1), quantum(&w)), (vec![1], (true, false)), "offered again, agreed and in use");
+    for (_, from, mut d) in held {
+        w.on(1, |dev, now, out| dev.from_network(&mut d, from, now, out));
+    }
+    assert_eq!(quantum(&w), (true, false));
+}
+
+#[test]
+fn a_side_whose_answer_arrived_names_the_key_it_answered_with() {
+    let mut w = World::with([PostQuantum::Prefer; 2]);
+    w.send(0, 1);
+    w.after(2);
+    let key_of = |w: &World, i: usize| w.nodes[i].dev.peers.iter().flatten().next().unwrap().quantum.current.clone().unwrap();
+    let first = key_of(&w, 0);
+    // both send until the first side has a new key in use, and then it is never heard again
+    let mut n = 2;
+    while key_of(&w, 0) == first {
+        w.send(0, n);
+        w.send(1, n);
+        n += 1;
+        for _ in 0..1_000 {
+            if key_of(&w, 0) != first {
+                break;
+            }
+            w.run(w.now + 1);
+        }
+        assert!(n < 9_000, "no new key");
+    }
+    let to = w.nodes[1].at;
+    w.air.retain(|_, a| a.0 != to);
+    assert!(key_of(&w, 1) == first, "it can't know that its answer arrived");
+    let second = key_of(&w, 0);
+    let late = w.now + 200_000;
+    while w.now < late {
+        w.run(w.now + 1);
+        w.air.retain(|_, a| a.0 != to);
+    }
+    w.send(1, n);
+    w.after(2);
+    assert_eq!(w.numbers(0).last(), Some(&n));
+    assert!(key_of(&w, 1) == second && key_of(&w, 0) == second, "straight to the new key, with none in between");
+}
+
+#[test]
+fn a_handshake_begun_beside_the_peers_does_not_undo_what_it_led_to() {
+    // whenever the second side starts its own, around the first's
+    let mut tried = 0;
+    for apart in (0..500).step_by(5) {
+        let mut w = World::with([PostQuantum::Prefer; 2]);
+        let to = w.nodes[0].at;
+        w.change(1, PeerUpdate { endpoint: Some(to), ..PeerUpdate::new(key(0).public()) });
+        w.send(1, 1);
+        w.air.clear(); // nobody was there yet
+        w.run(w.now + 4_900 + apart);
+        let start = w.now;
+        w.send(0, 2);
+        w.run(start + 60);
+        // two that pass each other in the air end both, in any WireGuard, and are sent again after five seconds
+        let first = |by| w.log.iter().find(|(t, i, k)| *t + 20 > start && *i == by && *k == Kind::Initiation).map(|l| l.0);
+        if first(1).is_some_and(|t| t.abs_diff(start) < 20) {
+            continue;
+        }
+        tried += 1;
+        w.run(start + 1_000);
+        assert!(w.numbers(1) == [2] && w.numbers(0) == [1], "{apart}: still waiting after a second");
+    }
+    assert!(tried > 80, "{tried}");
+}

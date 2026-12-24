@@ -26,7 +26,7 @@ use rusty_wires_engine::proto::{Opened, Opening, Sealing, datagram_len, open_tog
 use rusty_wires_engine::{Device, HEADROOM, Now, PostQuantum, Random, Sink};
 use rusty_wires_tun::offload::{Cut, Joiner, split};
 use rusty_wires_tun::offload;
-use rusty_wires_tun::{LONGEST, MOST, Sockets, Tun, interface_exists, told_to_end, wait};
+use rusty_wires_tun::{LONGEST, MOST, Received, Sockets, Tun, interface_exists, told_to_end, wait};
 
 use crate::tool::CONTROL_DIR;
 
@@ -39,6 +39,9 @@ const BATCH: usize = 65_536;
 const FRAME: usize = 65_536 + offload::NOTE;
 /// Threads each way, at most. Past a few the reads and writes, one at a time, are the limit.
 const THREADS: usize = 4;
+/// The most reads from one socket for a batch. By bytes alone a flood of tiny datagrams would keep real
+/// packets waiting for tens of thousands of reads, and one of empty ones without end.
+const READS: usize = 64;
 /// While one socket is busy, the other is still looked at every so many batches.
 const LOOK_EVERY: u64 = 16;
 /// A control request longer than this is not one. A thousand peers fit many times over.
@@ -57,6 +60,10 @@ impl Random for System {
 /// Start `name` in a process of its own, and return once it can be configured.
 pub fn spawn(name: &str, policy: PostQuantum) -> Result<(), String> {
     let policy = crate::POLICIES.iter().find(|p| p.1 == policy).map_or("require", |p| p.0);
+    let socket = control_path(name);
+    if UnixStream::connect(&socket).is_ok() {
+        return Err(format!("there is already a tunnel {name}"));
+    }
     let me = std::env::current_exe().map_err(|e| format!("cannot find myself: {e}"))?;
     let mut child = Command::new(me)
         .args(["--foreground", "--post-quantum", policy, name])
@@ -67,7 +74,6 @@ pub fn spawn(name: &str, policy: PostQuantum) -> Result<(), String> {
         .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot start: {e}"))?;
-    let socket = control_path(name);
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(Some(_)) = child.try_wait() {
@@ -101,8 +107,18 @@ struct Control {
 impl Control {
     fn listen(name: &str) -> io::Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(CONTROL_DIR)?;
+        // it may have been there, for other programs too. Who may look into it is not for us to say, but where
+        // anybody may write, anybody could put a socket in place of ours
+        let mode = fs::metadata(CONTROL_DIR)?.permissions().mode();
+        if mode & 0o002 != 0 {
+            fs::set_permissions(CONTROL_DIR, fs::Permissions::from_mode(mode & 0o7775))?;
+        }
         let path = control_path(name);
-        // one left by a tunnel that was killed; a live one has the interface, which was checked
+        // the interface of a live tunnel may have been renamed or moved, so its name being free says little
+        if UnixStream::connect(&path).is_ok() {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+        // one left by a tunnel that was killed
         match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -256,6 +272,12 @@ struct Engine {
 
 /// Run `name` until its interface is deleted, or a signal says so.
 pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
+    // however this was built: a tunnel with one thread less would stand still and look alive
+    let say = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |why| {
+        say(why);
+        std::process::abort();
+    }));
     if interface_exists(name) {
         return Err(format!("there is already an interface {name}"));
     }
@@ -302,6 +324,33 @@ fn rooms(mut bytes: &mut [u8], starts: impl Iterator<Item = usize>) -> impl Iter
         (bytes, gone) = (more, start + end);
         Some(room)
     })
+}
+
+/// Read from the sockets that are `ready`, `first` before the other, up to a batch: where each datagram
+/// starts, its length and its sender. Whether more may be waiting.
+fn gather(
+    ready: &mut [bool; 2],
+    first: usize,
+    into: &mut [u8],
+    used: &mut usize,
+    got: &mut Vec<(usize, usize, SocketAddr)>,
+    mut receive: impl FnMut(usize, &mut [u8]) -> io::Result<Received>,
+) -> bool {
+    for which in [first, 1 - first] {
+        let mut reads = 0;
+        while ready[which] && *used < BATCH && reads < READS {
+            reads += 1;
+            match receive(which, &mut into[*used..*used + FRAME]) {
+                Ok(r) => {
+                    got.extend((0..r.len).step_by(r.each).map(|i| (*used + i, r.each.min(r.len - i), r.from)));
+                    *used += r.len;
+                }
+                // nothing more, or an earlier send that bounced and is told here
+                Err(_) => ready[which] = false,
+            }
+        }
+    }
+    *ready != [false; 2]
 }
 
 /// The same datagram length to one address, standing end to end: one system call.
@@ -530,7 +579,6 @@ impl Tunnel {
         loop {
             let idle = l.ready == [false; 2];
             if look || idle {
-                look = false;
                 let [v4, v6] = l.sockets.as_fds();
                 match wait([v4, v6, Some(self.moved.fd())], (!idle).then_some(Duration::ZERO)) {
                     Ok([v4, v6, moved]) => {
@@ -548,32 +596,26 @@ impl Tunnel {
                     }
                 }
             }
-            for which in 0..2 {
-                while l.ready[which] && used < BATCH {
-                    match l.sockets.receive(which, &mut into[used..used + FRAME]) {
-                        Ok(r) => {
-                            got.extend((0..r.len).step_by(r.each).map(|i| (used + i, r.each.min(r.len - i), r.from)));
-                            used += r.len;
-                        }
-                        // nothing more, or an earlier send that bounced and is told here
-                        Err(_) => l.ready[which] = false,
-                    }
-                }
-            }
+            // they take turns to be first, or a flood on one would leave nothing for the other
+            let more = gather(&mut l.ready, (l.batches % 2) as usize, into, &mut used, got, |which, into| l.sockets.receive(which, into));
             if !got.is_empty() {
-                return Some((l.sockets.clone(), used >= BATCH));
+                return Some((l.sockets.clone(), more));
             }
+            // whatever came was empty: see what else there is
+            look = true;
         }
     }
 
     /// Serve one control client: every request it makes.
     fn answer(&self, mut client: UnixStream) -> io::Result<()> {
         client.set_nonblocking(false)?;
-        client.set_read_timeout(Some(CLIENT_TIME))?;
-        client.set_write_timeout(Some(CLIENT_TIME))?;
+        // for all of it, not each read: the timers wait meanwhile
+        let left = |since: Instant| CLIENT_TIME.checked_sub(since.elapsed()).filter(|d| !d.is_zero()).ok_or(io::ErrorKind::TimedOut);
+        let asked = Instant::now();
         let mut text = Vec::new();
         let mut chunk = [0; 4_096];
         while !text.ends_with(b"\n\n") {
+            client.set_read_timeout(Some(left(asked)?))?;
             let n = client.read(&mut chunk)?;
             if n == 0 || text.len() as u64 > MAX_REQUEST {
                 return Ok(());
@@ -586,7 +628,14 @@ impl Tunnel {
             Ok(Request::Set(u)) => control::answer(self.apply(&u)),
             Err(e) => control::answer(Err(e)),
         };
-        client.write_all(reply.as_bytes())
+        // what we took to do it is not the client's fault
+        let (done, mut reply) = (Instant::now(), reply.as_bytes());
+        while !reply.is_empty() {
+            client.set_write_timeout(Some(left(done)?))?;
+            let n = client.write(reply)?;
+            reply = &reply[n..];
+        }
+        Ok(())
     }
 
     fn shown(&self) -> Shown {
@@ -619,5 +668,57 @@ impl Tunnel {
         while held.strong_count() > 0 && Instant::now() < until {
             thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Batches gathered while socket 0 is never dry and gives datagrams of `len` bytes, and socket 1 has
+    /// `real` of 100 bytes: how many reads until all of those are in, and the most for one batch.
+    fn flood(len: usize, mut real: usize) -> (usize, usize) {
+        let (from, mut into) = (SocketAddr::from(([192, 0, 2, 1], 1)), vec![0; BATCH + FRAME]);
+        let (mut reads, mut most, mut batch) = (0, 0, 0);
+        while real > 0 {
+            assert!(batch < 100, "starved");
+            let (mut got, mut used, before) = (Vec::new(), 0, reads);
+            let more = gather(&mut [true; 2], batch % 2, &mut into, &mut used, &mut got, |which, _| {
+                reads += 1;
+                match which {
+                    0 => Ok(Received { len, each: len.max(1), from }),
+                    _ if real == 0 => Err(io::ErrorKind::WouldBlock.into()),
+                    _ => {
+                        real -= 1;
+                        Ok(Received { len: 100, each: 100, from })
+                    }
+                }
+            });
+            assert!(more && got.iter().all(|(at, n, _)| at + n <= used));
+            most = most.max(reads - before);
+            batch += 1;
+        }
+        (reads, most)
+    }
+
+    #[test]
+    fn a_flood_on_one_socket_does_not_starve_the_other() {
+        for len in [0, 1, 31, 148, 1_452, 65_507] {
+            let (reads, most) = flood(len, 200);
+            assert!(most <= 2 * READS && reads <= 16 * READS, "{len}: {reads} reads, {most} for one batch");
+        }
+    }
+
+    #[test]
+    fn a_quiet_socket_is_read_until_it_is_dry() {
+        let (from, mut into) = (SocketAddr::from(([192, 0, 2, 1], 1)), vec![0; BATCH + FRAME]);
+        let (mut left, mut ready, mut got, mut used) = (3, [true, false], Vec::new(), 0);
+        let more = gather(&mut ready, 1, &mut into, &mut used, &mut got, |which, _| {
+            assert_eq!(which, 0, "the other had nothing");
+            left -= 1;
+            if left < 0 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(Received { len: 250, each: 100, from }) }
+        });
+        assert!(!more && ready == [false; 2] && used == 750);
+        assert_eq!(got.iter().map(|g| (g.0, g.1)).take(4).collect::<Vec<_>>(), [(0, 100), (100, 100), (200, 50), (250, 100)]);
     }
 }

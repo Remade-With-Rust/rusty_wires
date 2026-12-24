@@ -45,6 +45,10 @@ pub(crate) const RENEW: u64 = 3_600_000;
 pub(crate) const SPACING: u64 = 40;
 /// A peer gets one answer to a new offer in this time.
 pub(crate) const ANSWER_EVERY: u64 = 200;
+/// Between handshakes made only to use a key just agreed, at least; doubled, up to [`UPGRADE_MOST`], while
+/// they end without it.
+const UPGRADE_EVERY: u64 = 5_000;
+const UPGRADE_MOST: u64 = 60_000;
 /// The wait before an offer is sent again, doubled each time up to five seconds.
 const AGAIN: u64 = 300;
 
@@ -160,16 +164,23 @@ pub(crate) struct Quantum {
     pub speaks: Speaks,
     pub offer: Option<Box<Waiting>>,
     /// The last offer answered: its round, the answer, and when.
-    pub answered: Option<Box<(u32, [u8; MESSAGE], u64)>>,
+    pub answered: Option<Box<(u32, [u8; MESSAGE])>>,
+    /// When an answer was last worked out. A new session is no reason to do it sooner again.
+    pub answered_at: Option<u64>,
     pub inbox: Option<Box<Inbox>>,
     /// The key that sessions are made with.
     pub current: Option<Key>,
     /// The next one: both sides have it as far as this one knows, and no session was made with it yet.
     pub next: Option<Key>,
+    /// Whether the other side surely has `next`: it answered. One that we answered with may not have arrived.
+    pub sure: bool,
     /// When `current` was first used.
     pub made: u64,
     /// This side is to make a session with `next` now.
     pub upgrade: bool,
+    /// Not before this, and how long after one the next may be.
+    pub upgrade_from: u64,
+    pub upgrade_pause: u64,
     /// Until when packets wait rather than go through a session without such a key.
     pub hold_until: u64,
 }
@@ -177,7 +188,9 @@ pub(crate) struct Quantum {
 impl Quantum {
     /// The last bits of a handshake's stamp.
     pub fn hint(&self) -> u32 {
-        match (self.policy, self.next.as_ref().or(self.current.as_ref())) {
+        // a key the other side may not have would cost the one it has
+        let named = self.next.as_ref().filter(|_| self.sure || self.current.is_none()).or(self.current.as_ref());
+        match (self.policy, named) {
             (PostQuantum::Off, _) => 0,
             (_, Some(k)) => k.name(),
             (_, None) => MARK,
@@ -190,10 +203,16 @@ impl Quantum {
             return None;
         }
         let key = [&self.next, &self.current].into_iter().flatten().find(|k| k.name() == hint).cloned();
+        // it names the next one, so our answer did arrive
+        self.sure |= key.is_some() && key == self.next;
         self.speaks = match hint {
             _ if key.is_some() => Speaks::Yes,
             MARK => Speaks::Yes,
             0 => Speaks::No,
+            // we agreed on keys before, so it knows how
+            _ if self.next.is_some() || self.current.is_some() => Speaks::Yes,
+            // it did not know how, and a clock says nothing new
+            _ if self.speaks == Speaks::No => Speaks::No,
             // a key we lost, or just somebody's clock
             _ => Speaks::Unknown,
         };
@@ -211,6 +230,9 @@ impl Quantum {
             Some(_) => {}
             // the other side has none of ours
             None => (self.current, self.next) = (None, None),
+        }
+        if key.is_some() {
+            self.upgrade_pause = 0;
         }
         // messages belong to the session they went through
         (self.offer, self.answered, self.inbox, self.upgrade) = (None, None, None, false);
@@ -241,14 +263,32 @@ impl Quantum {
 
     /// When something is to be done next. `initiated` is when the last initiation was sent.
     pub fn due(&self, now: u64, initiated: Option<u64>) -> Option<u64> {
-        let upgrade = self.upgrade.then(|| initiated.map_or(now, |at| at + SPACING));
+        let upgrade = self.upgrade.then(|| initiated.map_or(now, |at| at + SPACING).max(self.upgrade_from));
         let hold = Some(self.hold_until).filter(|at| *at != 0 && *at != u64::MAX);
         [upgrade, hold, self.offer.as_ref().and_then(|o| o.again)].into_iter().flatten().min()
     }
 
-    /// Wipe every key. Who the peer is stays known.
+    /// Whether to make the session that uses `next` now. `initiated` is when the last initiation was sent.
+    pub fn upgrade_now(&mut self, now: u64, initiated: Option<u64>) -> bool {
+        let due = self.upgrade && now >= self.upgrade_from && initiated.is_none_or(|at| now >= at + SPACING);
+        if due {
+            self.upgrade = false;
+            self.upgrade_pause = (self.upgrade_pause * 2).clamp(UPGRADE_EVERY, UPGRADE_MOST);
+            self.upgrade_from = now + self.upgrade_pause;
+        }
+        due
+    }
+
+    /// Wipe every key. Who the peer is stays known, and what it may ask of us.
     pub fn forget(&mut self) {
-        *self = Self { policy: self.policy, speaks: self.speaks, ..Self::default() };
+        *self = Self {
+            policy: self.policy,
+            speaks: self.speaks,
+            answered_at: self.answered_at,
+            upgrade_from: self.upgrade_from,
+            upgrade_pause: self.upgrade_pause,
+            ..Self::default()
+        };
     }
 }
 

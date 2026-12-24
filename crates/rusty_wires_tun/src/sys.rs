@@ -199,6 +199,12 @@ pub(crate) fn join_received(s: &UdpSocket) {
     let _ = set_option(s, libc::SOL_UDP, libc::UDP_GRO, 1);
 }
 
+/// Send as large as the interface allows and let routers on the way cut it. Otherwise an ICMP message, which
+/// anybody can forge, decides how long our datagrams may be. IPv4 only: IPv6 routers do not cut. Best effort.
+pub(crate) fn ignore_path_mtu(s: &UdpSocket) {
+    let _ = set_option(s, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_OMIT);
+}
+
 /// Space for one control message of up to eight bytes, aligned for its header.
 type Control = [u64; 4];
 

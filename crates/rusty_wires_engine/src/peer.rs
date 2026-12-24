@@ -66,7 +66,6 @@ impl Live {
 /// An initiation sent.
 pub(crate) struct Sent {
     pub state: Initiator,
-    pub mac1: [u8; 16],
 }
 
 /// When each thing is due, if it is.
@@ -116,7 +115,12 @@ pub(crate) struct Peer {
     pub persistent_keepalive: u16,
 
     pub handshake: Option<Sent>,
+    /// The last handshake message to the peer, either kind: our index in it and its first MAC, which a
+    /// cookie sent for it is bound to.
+    pub said: Option<(u32, [u8; 16])>,
     pub initiated_at: Option<u64>,
+    /// The latest stamp sent. A clock that is set back must not make the next one worth nothing.
+    pub stamped: Duration,
     pub attempts: u32,
     pub last_stamp: Option<Timestamp>,
     pub answered_at: Option<u64>,
@@ -151,7 +155,9 @@ impl Peer {
             endpoint: None,
             persistent_keepalive: 0,
             handshake: None,
+            said: None,
             initiated_at: None,
+            stamped: Duration::ZERO,
             attempts: 0,
             last_stamp: None,
             answered_at: None,
@@ -212,7 +218,10 @@ impl Peer {
 
     /// Anything authentic was received: from there the peer is reached, wherever it has moved.
     pub fn heard(&mut self, now: u64, from: SocketAddr, len: usize) {
-        self.endpoint = Some(from);
+        // nothing can be sent to port 0
+        if from.port() != 0 {
+            self.endpoint = Some(from);
+        }
         self.received += len as u64;
         self.timers.silence = None;
         self.passed(now);
@@ -246,6 +255,7 @@ impl Peer {
         let persistent = self.timers.persistent;
         self.timers = Timers { persistent, soonest: persistent.unwrap_or(u64::MAX), ..Timers::default() };
         self.initiated_at = None;
+        self.said = None;
         self.another_keepalive = false;
         self.last_minute = false;
         free

@@ -62,6 +62,27 @@ processor time, and the first ping 45 ms.
 
 Not measured yet: traffic a router passes on for others, which is what they are for.
 
+### What 0.2.3 fixed
+
+We went through 0.2.2 looking for ways to disturb a tunnel. We found none to read, forge or crash it. These were real:
+
+- **Where the path takes less than a full datagram, large transfers stopped** while pings still went through. With the
+  usual MTU of 1,420 that is IPv6 over a PPPoE line, and a forged ICMP message could bring it about. In a test with a
+  path of 1,400 bytes, 0.2.2 carried nothing in two seconds. Such datagrams now go one at a time, in fragments.
+- **About 130 forged handshakes a second could keep a side from connecting.** It asks for proof of address while that
+  lasts, and its peer did not understand the request if it was the one answering.
+- One peer could make the others wait: by asking for key agreements without pause, or by sending from port 0, which
+  turned batching off for all.
+- A flood on the IPv4 socket could hold up IPv6, and very small datagrams everything.
+- A recorded handshake could change where a peer is thought to be. Now it takes a packet from there.
+- A clock that was set back could keep a side from connecting until its peer was restarted.
+- A tunnel does not carry its own datagrams any more, however many peers they would pass through, and a second start
+  under a live tunnel's name is refused.
+- A handshake that one side began beside the other's could undo the key they had just agreed on.
+
+What stays: a flood that fills the line or the processor still does, and while many real addresses flood a side with
+handshakes, a peer that is new or has moved may have to wait.
+
 ### What 0.2.2 fixed
 
 - A tunnel whose interface was moved to another network namespace made the kernel look for a driver once a second,
