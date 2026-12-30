@@ -65,9 +65,36 @@ It used 2.5 MB of memory. These are from the last build before post-quantum keys
 ran at the same speed: 312-318 against 314-319, alternating. Agreeing on a key took each router 10 to 20 ms of
 processor time, and the first ping 45 ms.
 
-Not measured yet: traffic a router passes on for others, which is what they are for.
+This table has not been repeated with a later version, so the 21% stands until it is. Not measured yet, with any
+version: traffic a router passes on for others, which is what they are for.
+
+### Days on one router
+
+0.2.3 has run on one of these routers since 24 December 2026, with **both ends of the tunnel on that one router** and
+almost no traffic. This tests endurance, not load. State on 30 December, 16:10 UTC:
+
+| | |
+|---|---|
+| Time run | about 146 hours in four stretches, the longest 83 hours and still going |
+| Why four | the router was given new firmware three times, as planned; the tunnel never stopped by itself |
+| Errors or panics in its log | none |
+| Pings, 20 every ten minutes, 56 and 1,372 bytes | 17,560 of 17,560 answered |
+| Memory of each end, in the longest stretch | 1,168 and 1,160 kB at the first look, 1,188 and 1,172 kB at the last |
+| Processor time in those 83 hours | 16.9 seconds, both ends together |
+
+Loss between those looks was not measured. Nor were packet loss on the line, a changed address, IPv6 or power use, on
+a router, with 0.2.1 or later.
 
 ### What 0.2.3 fixed
+
+Measured on one router, both ends on it, one TCP stream, **one run each**, 24 December 2026, in Mbit/s:
+
+| The path under the tunnel takes | 0.2.2 | 0.2.3 |
+|---|---|---|
+| A full datagram | 500 | 504 |
+| 1,400 bytes, less than the tunnel sends | stalls | 263 |
+
+So the fixes below cost no speed that one run could show. 0.2.3 has not been timed against the kernel's WireGuard.
 
 We went through 0.2.2 looking for ways to disturb a tunnel. We found none to read, forge or crash it. These were real:
 
@@ -91,7 +118,8 @@ handshakes, a peer that is new or has moved may have to wait.
 ### What 0.2.2 fixed
 
 - A tunnel whose interface was moved to another network namespace made the kernel look for a driver once a second,
-  and packets could be lost while it did. It now makes no such requests.
+  and packets could be lost while it did. It now makes no such requests. On a router 0.2.1 lost 7.5% to 8.8% of evenly
+  spaced packets this way, and 0.2.2 none.
 - A new MTU was not noticed once the interface had been moved or renamed. Now it is. To follow it into another
   namespace takes `CAP_SYS_ADMIN` and Linux 6.3 or later; without them the tunnel keeps the MTU it knew.
 - A tunnel stopped by a signal left its control socket behind. It now takes it away.
@@ -116,8 +144,9 @@ with **both ends of the tunnel on that one router**, so not to be compared with 
 | Four streams, Mbit/s | 468 | 433 | 383 |
 | Cycles per 1,368 bytes, both ends and TCP included | 52,200 | 57,200 | 68,600 |
 
-**Packets sent one at a time gain nothing, and there the kernel is cheaper**: by about 1.16 times for 1,420-byte packets
-at 5,000 a second and 1.28 for 52-byte ones at 9,000. With both cores kept busy by the measuring itself, 0.2.1 lost 68
+**Packets sent one at a time gain nothing, and there the kernel is cheaper**: by about 1.2 to 1.3 times,
+for 1,420-byte packets at 5,000 a second and 52-byte ones at 9,000. The spread was wide: the same program against itself
+gave 0.71 to 1.24. With both cores kept busy by the measuring itself, 0.2.1 lost 68
 and 218 of 280,000 in two runs, in bursts of a few milliseconds, 0.2.0 lost 178, and the kernel's none. Without that
 load nothing was lost. A live tunnel on a busy desktop showed no difference between 0.2.0 and 0.2.1: there the same program
 against itself varied by 13%.
