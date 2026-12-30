@@ -1,4 +1,4 @@
-### In The Wild with 480 Active Installs
+### In The Wild
 > [MATA Network](https://mata.network) is validating `rusty_wires` as the connection tool for the MATA WiFi ISP
 > network, where neighbours' routers carry each other's internet. It has carried live traffic between two Arm
 > routers with post-quantum keys on, the default. Still experimental: see below before relying on it.
