@@ -5,7 +5,8 @@
 **A timing leak in key agreement is fixed. We recommend that everyone updates.** The last step of
 X25519 was written without a branch, but the compiler made one: which way the program went depended on one bit
 of the not yet fully reduced result, which with real keys is the shared secret. We found it in 0.2.3, built with
-Rust 1.100 for x86-64, by checking the finished program; the same source is in every version since 0.1.0. We know of
+Rust 1.100 for x86-64, by checking the finished program; a build of 0.2.3 for Arm routers has it too, and 0.2.4's does
+not. The same source is in every version since 0.1.0. We know of
 no way to turn it into a key or a packet, but a key should not steer a program at all. A check now looks for this in
 every build that is tested.
 
@@ -27,7 +28,8 @@ Less work for the same traffic, measured on one x86-64 machine
 - A packet that comes alone takes 31% fewer system calls, and at 52 bytes 19% fewer instructions to encrypt and decrypt.
 - Large sends are cut into packets with 7% fewer instructions.
 
-Total speed did not change measurably on that machine, and nothing here has been timed on a router yet.
+Total speed did not change measurably on that machine. On an Arm router, measured after the release, TCP is as fast as
+before, and passing UDP on takes 10% to 27% less processor time.
 
 The guide, how it works, the results and the security notes have pages of their own.
 

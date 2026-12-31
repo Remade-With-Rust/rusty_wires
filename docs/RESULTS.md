@@ -26,8 +26,9 @@ It used 2.5 MB of memory. These are from the last build before post-quantum keys
 ran at the same speed: 312-318 against 314-319, alternating. Agreeing on a key took each router 10 to 20 ms of
 processor time, and the first ping 45 ms.
 
-This table has not been repeated with a later version, so the 21% stands until it is. Not measured yet, with any
-version: traffic a router passes on for others, which is what they are for.
+This table has not been repeated with a later version, so the 21% stands until it is. Traffic a router
+passes on for others, which is what they are for, has been measured on one router only: see
+[0.2.4 beside 0.2.3](#on-a-router).
 
 ## Days on one router
 
@@ -49,7 +50,7 @@ a router, with 0.2.1 or later.
 ## 0.2.4 beside 0.2.3
 
 0.2.4 beside 0.2.3, on one x86-64 desktop (Intel i7-14650HX, Linux 6.6 in a virtual machine),
-30 December 2026. **None of this has been measured on a router.** Instructions and system calls are counts, not times:
+30 December 2026; a router follows below. Instructions and system calls are counts, not times:
 fewer of them is less work, but does not say how much faster a tunnel gets.
 
 | Instructions, for the same work | 0.2.3 | 0.2.4 | |
@@ -77,7 +78,35 @@ Three rounds of each, alternating, two tunnels on that machine with the traffic 
 | UDP at 400 Mbit/s, processor time of the end that passes it on, in ticks | 48-52 | 45-47 |
 
 **Total speed is the same.** The processor time for UDP was lower in all three rounds, but in an earlier sitting the
-two overlapped, so we don't count it as a gain yet.
+two overlapped, so we don't count it as a gain on that machine.
+
+### On a router
+
+The same two versions on a router with a dual-core Arm Cortex-A53 at 1.3 GHz (Linux 6.12), 31 December 2026, with **all
+ends of the tunnels on that one router**: one tunnel direct, and two in a row where the middle passes the traffic on.
+Both versions were built for that processor. The order changed every round, and a second copy of 0.2.3 ran beside
+them to show how far equal programs differ. Median (lowest to highest), in Mbit/s:
+
+| TCP | 0.2.3 | 0.2.3 again | 0.2.4 |
+|---|---|---|---|
+| Direct, one stream | 479 (472-485) | 483 (451-490) | 491 (434-511) |
+| Direct, four streams | 455 (428-488) | 459 (435-487) | 460 (453-485) |
+| Passed on, one stream | 257 (231-260) | 258 (256-259) | 259 (250-260) |
+| Passed on, four streams | 225 (196-245) | 229 (207-245) | 234 (213-256) |
+
+Six rounds each, and 18 for the last line. Six rounds of that one had read 6% lower for 0.2.4; in the 18 that followed,
+0.2.4 was ahead in 9. **TCP is as fast as before.**
+
+| Processor time for UDP that is passed on, 9,000 datagrams a second, against 0.2.3 | 0.2.3 again | 0.2.4 |
+|---|---|---|
+| 1,392 bytes | 0.99 (0.94-1.12) | **0.90** (0.78-0.94) |
+| 132 bytes | 0.95 (0.82-1.39) | **0.73** (0.64-0.78) |
+
+**Passing UDP on takes 10% to 27% less processor time**, in six of six rounds each. For 45,000 datagrams through two
+tunnels the writes fell from about 90,000 to 15,300 at 1,392 bytes and 17,500 at 132. None arrived damaged or out of
+order. UDP over one tunnel was too uneven to call. A program used 1.8 to 2.4 MB of memory, 0.2.4 up to 0.1 MB more.
+
+Not measured with 0.2.4: a link between two routers, IPv6, and a long run.
 
 ## 0.2.3 beside 0.2.2
 
