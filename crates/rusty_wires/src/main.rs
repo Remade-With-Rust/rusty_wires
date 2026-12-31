@@ -84,6 +84,14 @@ fn post_quantum<'a>(words: &[&'a str], variable: Option<&str>) -> Result<(PostQu
     Ok((policy, words))
 }
 
+/// Bytes from the system's random source. There is no going on without them.
+pub(crate) fn random(out: &mut [u8]) {
+    if let Err(e) = getrandom::fill(out) {
+        eprintln!("no random source: {e}");
+        std::process::abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,13 +104,5 @@ mod tests {
         assert_eq!(of(&["-f", "--post-quantum", "off", "wg0"], Some("require")), Ok((PostQuantum::Off, vec!["-f", "wg0"])));
         assert!(of(&["--post-quantum", "Require", "wg0"], None).is_err());
         assert!(of(&["wg0"], Some("yes")).is_err() && of(&["wg0", "--post-quantum"], None).is_err());
-    }
-}
-
-/// Bytes from the system's random source. There is no going on without them.
-pub(crate) fn random(out: &mut [u8]) {
-    if let Err(e) = getrandom::fill(out) {
-        eprintln!("no random source: {e}");
-        std::process::abort();
     }
 }

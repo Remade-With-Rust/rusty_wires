@@ -32,21 +32,23 @@ const TCP: libc::c_ulong = 0x02 | 0x04 | 0x08;
 const UDP: libc::c_ulong = 0x20 | 0x40;
 
 /// Make `file`, an open `/dev/net/tun`, the other end of interface `name`: IP packets, each after the
-/// note of [`crate::offload`].
-pub(crate) fn attach_tun(file: &File, name: &str) -> io::Result<String> {
+/// note of [`crate::offload`]. Its name, and whether it takes UDP that is not yet cut.
+pub(crate) fn attach_tun(file: &File, name: &str) -> io::Result<(String, bool)> {
     let mut r = request(name)?;
     r.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
     // SAFETY: the descriptor is open for as long as `file` is borrowed, and TUNSETIFF reads and
     // writes one ifreq, which `r` is.
     check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &mut r) })?;
     // the most first; a kernel that takes none of them gives whole packets, with an empty note
+    let mut udp = false;
     for offer in [CHECKSUM | TCP | UDP, CHECKSUM | TCP] {
         // SAFETY: the descriptor is open, and TUNSETOFFLOAD takes its argument as a number.
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETOFFLOAD as _, offer) } == 0 {
+            udp = offer & UDP != 0;
             break;
         }
     }
-    Ok(name_in(&r))
+    Ok((name_in(&r), udp))
 }
 
 /// Any socket will do to ask about an interface. It has no address: a network namespace whose loopback

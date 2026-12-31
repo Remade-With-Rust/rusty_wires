@@ -240,8 +240,45 @@ impl<S> Lane<S> {
     }
 }
 
+/// Whether packets come one by one, each long after the last, as in a call or a game. Asking for a second
+/// one then only tells that there is none, and that costs as much as the first. So it is left out, but for
+/// every so many: if they come faster, that finds two, and from then on each batch takes all there are.
+#[derive(Default)]
+struct Pace {
+    /// Batches in a row that were one small read.
+    alone: u32,
+}
+
+impl Pace {
+    /// This many alone make it slow.
+    const SURE: u32 = 8;
+    const LOOK_EVERY: u32 = 16;
+    /// A read of more than this is no lone packet.
+    const SMALL: usize = 2_048;
+
+    fn slow(&self) -> bool {
+        self.alone >= Self::SURE
+    }
+    /// Whether to ask for more after the first read.
+    fn look(&self) -> bool {
+        !self.slow() || self.alone.is_multiple_of(Self::LOOK_EVERY)
+    }
+    fn took(&mut self, reads: usize, bytes: usize) {
+        self.alone = if reads == 1 && bytes <= Self::SMALL { self.alone.wrapping_add(1).max(1) } else { 0 };
+    }
+}
+
+/// What the threads that read the interface share.
+#[derive(Default)]
+struct Reading {
+    /// When the interface's MTU was last looked at.
+    mtu_checked: Duration,
+    pace: Pace,
+}
+
 /// What the threads that take datagrams share.
 struct Listening {
+    pace: Pace,
     sockets: Arc<Sockets>,
     ready: [bool; 2],
     batches: u64,
@@ -258,8 +295,7 @@ struct Tunnel {
     bell: Bell,
     /// For the threads on the sockets: there are new ones.
     moved: Bell,
-    /// When the interface's MTU was last looked at.
-    outward: Lane<Duration>,
+    outward: Lane<Reading>,
     inward: Lane<Listening>,
     end: Mutex<Option<io::Result<()>>>,
 }
@@ -299,8 +335,8 @@ pub fn run(name: &str, policy: PostQuantum) -> Result<(), String> {
         started: Instant::now(),
         bell,
         moved,
-        outward: Lane::new(Duration::ZERO),
-        inward: Lane::new(Listening { sockets, ready: [false; 2], batches: 0 }),
+        outward: Lane::new(Reading::default()),
+        inward: Lane::new(Listening { pace: Pace::default(), sockets, ready: [false; 2], batches: 0 }),
         end: Mutex::new(None),
     });
     for _ in 0..thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS) {
@@ -327,8 +363,10 @@ fn rooms(mut bytes: &mut [u8], starts: impl Iterator<Item = usize>) -> impl Iter
 }
 
 /// Read from the sockets that are `ready`, `first` before the other, up to a batch: where each datagram
-/// starts, its length and its sender. Whether more may be waiting.
+/// starts, its length and its sender. Whether more may be waiting. Unless told to `look` for more, one read
+/// from each is all; there may be more then, and waiting on the sockets will tell.
 fn gather(
+    look: bool,
     ready: &mut [bool; 2],
     first: usize,
     into: &mut [u8],
@@ -344,6 +382,7 @@ fn gather(
                 Ok(r) => {
                     got.extend((0..r.len).step_by(r.each).map(|i| (*used + i, r.each.min(r.len - i), r.from)));
                     *used += r.len;
+                    ready[which] = look;
                 }
                 // nothing more, or an earlier send that bounced and is told here
                 Err(_) => ready[which] = false,
@@ -434,7 +473,7 @@ impl Tunnel {
         let mut aside = Aside::default();
         let mut turn = None;
         loop {
-            let Some((n, ())) = self.outward.take(&mut turn, |mtu_checked| self.take_frames(mtu_checked, &mut frames, &mut read)) else { return };
+            let Some((n, ())) = self.outward.take(&mut turn, |r| self.take_frames(r, &mut frames, &mut read)) else { return };
             let mtu = self.mtu.load(Relaxed);
             for (at, len) in read.drain(..) {
                 // a frame the kernel got wrong is not one to send
@@ -475,15 +514,24 @@ impl Tunnel {
 
     /// Read what this host sends, up to a batch; where each frame starts in `frames`, and its length.
     /// None when it is over; else whether more may be waiting.
-    fn take_frames(&self, mtu_checked: &mut Duration, frames: &mut [u8], read: &mut Vec<(usize, usize)>) -> Option<((), bool)> {
+    fn take_frames(&self, r: &mut Reading, frames: &mut [u8], read: &mut Vec<(usize, usize)>) -> Option<((), bool)> {
         let mut used = 0;
         let mut more = false;
+        if r.pace.slow()
+            && let Err(e) = wait([Some(self.tun.as_fd())], None)
+        {
+            self.finish(Err(e));
+            return None;
+        }
         loop {
             let error = match self.tun.read(&mut frames[used..used + FRAME]) {
                 Ok(0) => io::ErrorKind::WouldBlock.into(),
                 Ok(n) => {
                     read.push((used, n));
                     used += n;
+                    if !r.pace.look() {
+                        break;
+                    }
                     if used < BATCH && read.len() < MOST {
                         continue;
                     }
@@ -508,9 +556,10 @@ impl Tunnel {
                 }
             }
         }
+        r.pace.took(read.len(), used);
         let now = self.started.elapsed();
-        if now >= *mtu_checked + Duration::from_secs(1) {
-            *mtu_checked = now;
+        if now >= r.mtu_checked + Duration::from_secs(1) {
+            r.mtu_checked = now;
             // whoever set the interface up may have changed it
             if let Ok(mtu) = self.tun.mtu()
                 && self.mtu.swap(mtu as usize, Relaxed) != mtu as usize
@@ -529,7 +578,7 @@ impl Tunnel {
         let mut places: Vec<(usize, usize, SocketAddr)> = Vec::new();
         let mut opened: Vec<(usize, usize, SocketAddr, Opened)> = Vec::new();
         let mut packets: Vec<(usize, usize)> = Vec::new();
-        let mut joiner = Joiner::default();
+        let mut joiner = Joiner::new(self.tun.joins_udp());
         let mut aside = Aside::default();
         let mut turn = None;
         loop {
@@ -597,8 +646,9 @@ impl Tunnel {
                 }
             }
             // they take turns to be first, or a flood on one would leave nothing for the other
-            let more = gather(&mut l.ready, (l.batches % 2) as usize, into, &mut used, got, |which, into| l.sockets.receive(which, into));
+            let more = gather(l.pace.look(), &mut l.ready, (l.batches % 2) as usize, into, &mut used, got, |which, into| l.sockets.receive(which, into));
             if !got.is_empty() {
+                l.pace.took(got.len(), used);
                 return Some((l.sockets.clone(), more));
             }
             // whatever came was empty: see what else there is
@@ -683,7 +733,7 @@ mod tests {
         while real > 0 {
             assert!(batch < 100, "starved");
             let (mut got, mut used, before) = (Vec::new(), 0, reads);
-            let more = gather(&mut [true; 2], batch % 2, &mut into, &mut used, &mut got, |which, _| {
+            let more = gather(true, &mut [true; 2], batch % 2, &mut into, &mut used, &mut got, |which, _| {
                 reads += 1;
                 match which {
                     0 => Ok(Received { len, each: len.max(1), from }),
@@ -709,11 +759,46 @@ mod tests {
         }
     }
 
+    /// How many batches and how many reads it takes, when `waiting` says how many packets there are each time.
+    fn paced(waiting: impl Iterator<Item = usize>) -> (usize, usize) {
+        let (mut pace, mut left, mut batches, mut reads) = (Pace::default(), 0, 0, 0);
+        for more in waiting {
+            left += more;
+            while left > 0 {
+                let mut took = 0;
+                loop {
+                    reads += 1;
+                    if left == 0 {
+                        break;
+                    }
+                    (left, took) = (left - 1, took + 1);
+                    if !pace.look() {
+                        break;
+                    }
+                }
+                pace.took(took, took * 100);
+                batches += 1;
+            }
+        }
+        (batches, reads)
+    }
+
+    #[test]
+    fn lone_packets_are_not_asked_for_twice_and_a_burst_is_still_taken_whole() {
+        // a call: a thousand packets, each alone
+        let (batches, reads) = paced((0..1_000).map(|_| 1));
+        assert!(batches == 1_000 && reads < 1_080, "{reads}");
+        // and then a download begins
+        let (batches, _) = paced((0..1_000).map(|i| if i < 500 { 1 } else { 50 }));
+        assert!(batches <= 1_000 + Pace::LOOK_EVERY as usize, "{batches}");
+        assert_eq!(paced((0..100).map(|_| 50)).0, 100);
+    }
+
     #[test]
     fn a_quiet_socket_is_read_until_it_is_dry() {
         let (from, mut into) = (SocketAddr::from(([192, 0, 2, 1], 1)), vec![0; BATCH + FRAME]);
         let (mut left, mut ready, mut got, mut used) = (3, [true, false], Vec::new(), 0);
-        let more = gather(&mut ready, 1, &mut into, &mut used, &mut got, |which, _| {
+        let more = gather(true, &mut ready, 1, &mut into, &mut used, &mut got, |which, _| {
             assert_eq!(which, 0, "the other had nothing");
             left -= 1;
             if left < 0 { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(Received { len: 250, each: 100, from }) }

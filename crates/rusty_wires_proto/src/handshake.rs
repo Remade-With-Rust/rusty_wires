@@ -355,7 +355,7 @@ mod tests {
             let p = to.open(&mut m[..n]).unwrap();
             assert_eq!(&p[..text.len()], text);
             assert!(p[text.len()..].iter().all(|b| *b == 0));
-            assert_eq!(to.open(&mut replay.clone()[..n]), Err(Error::Replayed));
+            assert_eq!(to.open(&mut { replay }[..n]), Err(Error::Replayed));
         }
         // a keepalive is an empty packet
         let n = a.seal(&[], 1420, &mut m).unwrap();

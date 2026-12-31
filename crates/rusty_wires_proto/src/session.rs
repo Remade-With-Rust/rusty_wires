@@ -202,8 +202,14 @@ fn nothing<'a>() -> [Message<'a>; TOGETHER] {
 /// [`Sealing::seal_in_place`] for each, in order, and what came of it to `done`. For less than one after
 /// another where neighbours are of one session.
 pub fn seal_together<'a>(each: impl Iterator<Item = (Sealing, &'a mut [u8])>, mut done: impl FnMut(Result<usize, Error>)) {
+    let (_, most) = each.size_hint();
     let mut each = each.peekable();
     while let Some((first, out)) = each.next() {
+        if most == Some(1) {
+            // alone, as at low rates most are: no group to set up
+            done(first.seal_in_place(out));
+            continue;
+        }
         let Sealing { key, theirs, counter, packet, mtu } = first;
         let (mut messages, mut tags, mut n) = (nothing(), [const { None }; TOGETHER], 0);
         // one that has no room ends its group, and is told of after it
@@ -237,8 +243,13 @@ pub fn open_together<'a>(each: impl Iterator<Item = (Opening, &'a mut [u8])>, mu
         let (body, tag) = message.get_mut(HEADER..)?.split_last_chunk_mut()?;
         Some((body, *tag))
     }
+    let (_, most) = each.size_hint();
     let mut each = each.peekable();
     while let Some((first, message)) = each.next() {
+        if most == Some(1) {
+            done(first.open(message));
+            continue;
+        }
         let Opening { key, ours, counter } = first;
         let (mut messages, mut n) = (nothing(), 0);
         // one that is too short to be a message ends its group, and is told of after it

@@ -16,6 +16,7 @@ use crate::sys;
 pub struct Tun {
     file: File,
     name: String,
+    udp: bool,
     asks: Mutex<Asks>,
 }
 
@@ -40,10 +41,10 @@ impl Tun {
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open("/dev/net/tun")
             .map_err(|e| io::Error::new(e.kind(), format!("/dev/net/tun: {e} (is the tun driver there?)")))?;
-        let name = sys::attach_tun(&file, name)?;
+        let (name, udp) = sys::attach_tun(&file, name)?;
         let socket = sys::any_socket()?;
         let index = sys::index(&socket, &name)?;
-        let tun = Self { file, name, asks: Mutex::new(Asks { socket, index }) };
+        let tun = Self { file, name, udp, asks: Mutex::new(Asks { socket, index }) };
         tun.set_mtu(mtu)?;
         // a kernel that will not only makes a busy tunnel slower to answer
         let _ = sys::set_queue(&tun.name, QUEUE);
@@ -53,6 +54,12 @@ impl Tun {
     /// The name the interface was made with.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the kernel takes many UDP datagrams as one frame here (Linux 6.2 and later): for
+    /// [`crate::offload::Joiner::new`].
+    pub fn joins_udp(&self) -> bool {
+        self.udp
     }
 
     /// Change the interface's MTU.
