@@ -9,8 +9,14 @@ publish = false
 
 [dependencies]
 rusty_wires_engine.workspace = true
+rusty_wires_kernels.workspace = true
+rusty_wires_pq.workspace = true
 rusty_wires_tun.workspace = true
 
 # the counting allocator is the one unsafe thing here
 [lints.rust]
 unsafe_code = "deny"
+
+[lints.clippy]
+manual_is_multiple_of = "allow"
+type_complexity = "allow"

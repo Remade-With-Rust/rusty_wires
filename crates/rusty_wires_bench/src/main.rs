@@ -8,6 +8,7 @@
 //! rusty_wires_bench check  <traffic> <rounds>   a hash of every byte that came out
 //! rusty_wires_bench clock  <traffic> <rounds>   nanoseconds per round, the best of many
 //! rusty_wires_bench cut|join <rounds>           the interface's side, for callgrind too
+//! rusty_wires_bench secrets                     whether a branch or an address depends on a key; under valgrind
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -19,6 +20,8 @@ use rusty_wires_engine::proto::SecretKey;
 use rusty_wires_engine::proto::datagram_len;
 use rusty_wires_engine::{Device, HEADROOM, Now, PeerUpdate, PostQuantum, Random, Sink, Update};
 use rusty_wires_tun::offload::{Cut, Joiner, NOTE, split};
+
+mod secrets;
 
 struct Counting;
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -213,11 +216,10 @@ const TRAFFIC: [(&str, u32, &[(usize, usize)]); 6] = [
     ("crowded", 500, &[(0, 160), (1, 160)]),
 ];
 
-/// Sixteen packets of `size` bytes sealed and opened as the tunnel does, a batch a round: `together`, or one
+/// Some packets of `size` bytes sealed and opened as the tunnel does, a batch a round: `together`, or one
 /// after another.
-fn batch(together: bool, size: usize, rounds: u32) {
+fn batch(together: bool, packets: usize, size: usize, rounds: u32) {
     use rusty_wires_engine::proto::{self, HEADER, INITIATION_LEN, Identity, Initiator, Opening, Psk, RESPONSE_LEN, Sealing, Session, Timestamp, receive_initiation};
-    const PACKETS: usize = 16;
     let secret = |b: u8| SecretKey::from_bytes([b; 32]);
     let (a, b) = (Identity::new(secret(1)), Identity::new(secret(2)));
     let (to_b, to_a) = (a.know(b.public()), b.know(a.public()));
@@ -226,12 +228,12 @@ fn batch(together: bool, size: usize, rounds: u32) {
     let keys = receive_initiation(&b, &init, |_| Some(&to_a)).and_then(|r| r.respond(&Psk::NONE, secret(4), 2, &mut resp)).expect("a response");
     let (mut x, mut y) = (Session::new(hs.finish(&resp).expect("keys")), Session::new(keys));
     let each = proto::datagram_len(size, 1_420);
-    let mut bytes = vec![7u8; each * PACKETS];
+    let mut bytes = vec![7u8; each * packets];
     let (mut sealing, mut opening, mut opened): (Vec<Sealing>, Vec<Opening>, Vec<proto::Opened>) = Default::default();
     let mut passed = 0u32;
     let start = Instant::now();
     for _ in 0..rounds {
-        sealing.extend((0..PACKETS).map(|_| x.prepare_seal(size, 1_420).expect("a counter")));
+        sealing.extend((0..packets).map(|_| x.prepare_seal(size, 1_420).expect("a counter")));
         let work = sealing.drain(..).zip(bytes.chunks_mut(each));
         if together {
             proto::seal_together(work, |r| assert_eq!(r, Ok(each)));
@@ -248,7 +250,7 @@ fn batch(together: bool, size: usize, rounds: u32) {
         passed += opened.drain(..).filter(|o| y.accept(o).is_ok()).count() as u32;
     }
     let spent = start.elapsed();
-    assert_eq!(passed, rounds * PACKETS as u32);
+    assert_eq!(passed, rounds * packets as u32);
     assert!(bytes[HEADER..HEADER + size].iter().all(|b| *b == 7));
     println!("{size}: {:.1} ns per packet", spent.as_nanos() as f64 / f64::from(passed));
 }
@@ -383,14 +385,18 @@ fn main() {
     if args == ["core"] {
         return core();
     }
+    if args == ["secrets"] {
+        return secrets::check();
+    }
     let usage = || -> ! {
-        eprintln!("usage: rusty_wires_bench count|census|check|clock <traffic>|many<size>|alone<size> <rounds>");
+        eprintln!("usage: rusty_wires_bench count|census|check|clock <traffic>|many<size>|alone<size>|one<size> <rounds>");
         std::process::exit(2);
     };
     let [what, name, rounds] = args.as_slice() else { usage() };
-    for (way, together) in [("many", true), ("alone", false)] {
+    // sixteen as a group, sixteen one after another, and a group of one
+    for (way, together, packets) in [("many", true, 16), ("alone", false, 16), ("one", true, 1)] {
         if let Some(Ok(size)) = name.strip_prefix(way).map(str::parse) {
-            return batch(together, size, rounds.parse().expect("how many rounds"));
+            return batch(together, packets, size, rounds.parse().expect("how many rounds"));
         }
     }
     let Some((_, others, shape)) = TRAFFIC.iter().find(|t| t.0 == name) else { usage() };

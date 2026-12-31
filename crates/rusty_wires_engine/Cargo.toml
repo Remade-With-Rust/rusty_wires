@@ -13,5 +13,8 @@ categories.workspace = true
 rusty_wires_pq.workspace = true
 rusty_wires_proto.workspace = true
 
+[dev-dependencies]
+getrandom = "0.4"
+
 [lints]
 workspace = true

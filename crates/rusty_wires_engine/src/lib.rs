@@ -5,6 +5,19 @@
 //!
 //! The timing follows the protocol's published rules; where they leave a choice, it does what the
 //! WireGuard project's own Go implementation does, so the two behave alike.
+//!
+//! A host does five things:
+//!
+//! | When | It calls |
+//! |---|---|
+//! | the configuration changes | [`Device::apply`] |
+//! | the interface has a packet | [`Device::from_tunnel`] |
+//! | the socket has a datagram | [`Device::from_network`] |
+//! | the time of [`Device::next_tick`] has come | [`Device::tick`] |
+//! | someone asks how it stands | [`Device::status`] |
+//!
+//! and has a [`Sink`] that sends and delivers. [A whole one](https://github.com/Remade-With-Rust/rusty_wires/blob/main/crates/rusty_wires_engine/examples/two_tunnels.rs),
+//! with two tunnels and no socket, takes a hundred lines.
 
 #![deny(missing_docs)]
 

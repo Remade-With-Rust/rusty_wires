@@ -460,6 +460,8 @@ name = "rusty_wires_bench"
 version = "0.2.3"
 dependencies = [
  "rusty_wires_engine",
+ "rusty_wires_kernels",
+ "rusty_wires_pq",
  "rusty_wires_tun",
 ]
 
@@ -475,6 +477,7 @@ dependencies = [
 name = "rusty_wires_engine"
 version = "0.2.3"
 dependencies = [
+ "getrandom",
  "rusty_wires_pq",
  "rusty_wires_proto",
 ]

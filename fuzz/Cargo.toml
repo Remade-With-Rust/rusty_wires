@@ -1,0 +1,67 @@
+[package]
+name = "rusty_wires_fuzz"
+description = "Hostile input for every place where rusty_wires reads what others wrote"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# apart from the rest: the fuzzer wants a nightly compiler, and `storm` does not
+[workspace]
+
+[features]
+guided = ["dep:libfuzzer-sys"]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
+rusty_wires_conf = { path = "../crates/rusty_wires_conf" }
+rusty_wires_engine = { path = "../crates/rusty_wires_engine" }
+rusty_wires_pq = { path = "../crates/rusty_wires_pq" }
+rusty_wires_tun = { path = "../crates/rusty_wires_tun" }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "storm"
+path = "src/bin/storm.rs"
+test = false
+
+[[bin]]
+name = "texts"
+path = "fuzz_targets/texts.rs"
+test = false
+doc = false
+required-features = ["guided"]
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+required-features = ["guided"]
+
+[[bin]]
+name = "network"
+path = "fuzz_targets/network.rs"
+test = false
+doc = false
+required-features = ["guided"]
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
+test = false
+doc = false
+required-features = ["guided"]
+
+[[bin]]
+name = "quantum"
+path = "fuzz_targets/quantum.rs"
+test = false
+doc = false
+required-features = ["guided"]

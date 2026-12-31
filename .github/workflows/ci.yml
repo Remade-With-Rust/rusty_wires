@@ -1,0 +1,139 @@
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays: longer fuzzing, and new compilers
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The packet code is written three times over: AVX2, NEON, and portable. Both processors run it, and the corpus
+  # made by wireguard-go is read on each.
+  test:
+    name: tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo run -p rusty_wires_engine --example two_tunnels
+
+  # The finished program at one end and the Linux kernel's WireGuard at the other, then two of ours.
+  live:
+    name: live against the kernel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wireguard-tools iperf3
+      - run: cargo build --release -p rusty_wires
+      - run: sudo oracle/live.sh target/release/rusty-wires
+
+  # Does a branch or an address depend on a key? Looked at in the finished program, as the compiler left it.
+  # The check first leaks on purpose, twice, and fails if it does not see that.
+  secrets:
+    name: no timing leaks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+      - run: cargo build --release -p rusty_wires_bench
+      - run: valgrind -q --error-limit=no target/release/rusty_wires_bench secrets
+
+  # Hostile input for every place that reads what others wrote: configuration, the control socket, the interface's
+  # frames, datagrams from strangers, from a peer, and post-quantum messages.
+  storm:
+    name: hostile input (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo run --release --bin storm -- ${{ github.event_name == 'schedule' && 1200 || 100 }}
+        working-directory: fuzz
+
+  # The same checks, with a fuzzer that sees which code its input reaches. It wants a nightly compiler.
+  guided:
+    name: guided fuzzing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [texts, frames, network, peer, quantum]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz run --features guided ${{ matrix.what }} -- -max_total_time=600 -max_len=16384
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: found-by-${{ matrix.what }}
+          path: fuzz/artifacts
+
+  lint:
+    name: lints, documentation, no C
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # `libc` is declarations only. Anything that compiles or links C comes with one of these
+      - name: No C in the program
+        run: |
+          tree=$(cargo tree -p rusty_wires --target all -e normal,build --prefix none | awk '{print $1}' | sort -u)
+          echo "$tree" | grep -qx rusty_wires_kernels || { echo "the list is not what it should be"; exit 1; }
+          if echo "$tree" | grep -E -- '-sys$|^(cc|cmake|bindgen|pkg-config|nasm-rs)$'; then echo "::error::this brings C in"; exit 1; fi
+
+  older:
+    name: an older compiler (1.95)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p rusty_wires
