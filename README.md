@@ -70,17 +70,17 @@ version: traffic a router passes on for others, which is what they are for.
 
 ### Days on one router
 
-0.2.3 has run on one of these routers since 24 December 2026, with **both ends of the tunnel on that one router** and
-almost no traffic. This tests endurance, not load. State on 30 December, 16:10 UTC:
+0.2.3 ran on one of these routers from 24 December 2026, 13:40 UTC, to 31 December, 01:00 UTC, with **both ends of the
+tunnel on that one router** and almost no traffic. This tests endurance, not load. The test has ended:
 
 | | |
 |---|---|
-| Time run | about 146 hours in four stretches, the longest 83 hours and still going |
+| Time run | about 155 hours in four stretches, the longest 91.9 hours |
 | Why four | the router was given new firmware three times, as planned; the tunnel never stopped by itself |
 | Errors or panics in its log | none |
-| Pings, 20 every ten minutes, 56 and 1,372 bytes | 17,560 of 17,560 answered |
+| Pings, 20 every ten minutes, 56 and 1,372 bytes | 18,620 of 18,620 answered |
 | Memory of each end, in the longest stretch | 1,168 and 1,160 kB at the first look, 1,188 and 1,172 kB at the last |
-| Processor time in those 83 hours | 16.9 seconds, both ends together |
+| Processor time in those 91.9 hours | 18.7 seconds, both ends together |
 
 Loss between those looks was not measured. Nor were packet loss on the line, a changed address, IPv6 or power use, on
 a router, with 0.2.1 or later.
