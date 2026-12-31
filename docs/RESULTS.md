@@ -46,13 +46,13 @@ tunnel on that one router** and almost no traffic. This tests endurance, not loa
 Loss between those looks was not measured. Nor were packet loss on the line, a changed address, IPv6 or power use, on
 a router, with 0.2.1 or later.
 
-## After 0.2.3
+## 0.2.4 beside 0.2.3
 
-The code after 0.2.3 beside 0.2.3 itself, on one x86-64 desktop (Intel i7-14650HX, Linux 6.6 in a virtual machine),
+0.2.4 beside 0.2.3, on one x86-64 desktop (Intel i7-14650HX, Linux 6.6 in a virtual machine),
 30 December 2026. **None of this has been measured on a router.** Instructions and system calls are counts, not times:
 fewer of them is less work, but does not say how much faster a tunnel gets.
 
-| Instructions, for the same work | 0.2.3 | After | |
+| Instructions, for the same work | 0.2.3 | 0.2.4 | |
 |---|---|---|---|
 | Encrypt and decrypt one packet of 52 bytes | 2,765 | 2,234 | -19% |
 | One of 160 bytes | 3,980 | 3,448 | -13% |
@@ -62,7 +62,7 @@ fewer of them is less work, but does not say how much faster a tunnel gets.
 | Cut a large send into packets | 74,739 | 69,362 | -7% |
 | Join packets of four TCP streams | 71,351 | 71,877 | +0.7% |
 
-| System calls | 0.2.3 | After | |
+| System calls | 0.2.3 | 0.2.4 | |
 |---|---|---|---|
 | 500 packets, each alone, half of them each way | 2,276 | 1,574 | -31% |
 | Writes for 83,000 UDP datagrams passed on at 400 Mbit/s | 83,390 | 20,300 | -76% |
@@ -70,7 +70,7 @@ fewer of them is less work, but does not say how much faster a tunnel gets.
 
 Three rounds of each, alternating, two tunnels on that machine with the traffic passed through both:
 
-| | 0.2.3 | After |
+| | 0.2.3 | 0.2.4 |
 |---|---|---|
 | One TCP stream, Mbit/s | 6,612-6,904 | 6,603-6,873 |
 | Four streams, Mbit/s | 6,916-7,625 | 7,346-7,603 |

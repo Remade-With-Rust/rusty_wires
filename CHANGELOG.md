@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.2.4 (31 December 2026)
 
 **A timing leak in key agreement is fixed. We recommend that everyone updates.** The last step of
 X25519 was written without a branch, but the compiler made one: which way the program went depended on one bit
@@ -19,7 +19,7 @@ More on safety:
   the kernel's WireGuard, and all tests on Linux (x86-64 and Arm), macOS and Windows.
 
 Less work for the same traffic, measured on one x86-64 machine
-([the figures](https://github.com/Remade-With-Rust/rusty_wires/blob/main/docs/RESULTS.md#after-023)):
+([the figures](https://github.com/Remade-With-Rust/rusty_wires/blob/main/docs/RESULTS.md#024-beside-023)):
 
 - **UDP that is passed on is written many datagrams at a time**: 76% fewer writes.
 - **TCP packets that carry no number of their own are joined**, as those of Apple's systems and the BSDs: one write for
