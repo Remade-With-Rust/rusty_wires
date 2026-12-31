@@ -180,7 +180,7 @@ impl F {
             let (r2, c) = adc(r[2], 0, c);
             let (r3, c) = adc(r[3], 0, c);
             // at least the prime exactly if 19 more reaches 2^255
-            let take = ((r3 >> 63) | c).wrapping_neg();
+            let take = mask((r3 >> 63) | c);
             let less = [r0, r1, r2, r3 ^ 1 << 63];
             // r - p = r + 19 - 2^255: the top bit goes, unless the sum went past it
             for (r, l) in r.iter_mut().zip(less) {
@@ -201,10 +201,17 @@ impl F {
     }
 }
 
+/// All ones for a `bit` of 1, zero for 0. The compiler is not to know that it is one of the two: where it does,
+/// it makes a branch of what is written with a mask, as it did in [`F::to_bytes`].
+#[inline(always)]
+fn mask(bit: u64) -> u64 {
+    core::hint::black_box(bit).wrapping_neg()
+}
+
 /// Exchange the two if `bit` is 1.
 #[inline(always)]
 fn swap(bit: u64, a: &mut F, b: &mut F) {
-    let mask = core::hint::black_box(bit).wrapping_neg();
+    let mask = mask(bit);
     for (a, b) in a.0.iter_mut().zip(&mut b.0) {
         let t = mask & (*a ^ *b);
         *a ^= t;
@@ -261,7 +268,7 @@ pub(crate) fn x25519_two(a: (&[u8; 32], &[u8; 32]), b: (&[u8; 32], &[u8; 32])) -
 #[inline(always)]
 fn is_zero(a: F) -> u64 {
     let any = a.to_bytes().as_chunks::<8>().0.iter().fold(0, |all, w| all | u64::from_le_bytes(*w));
-    ((any | any.wrapping_neg()) >> 63).wrapping_sub(1)
+    mask(((any | any.wrapping_neg()) >> 63) ^ 1)
 }
 
 /// `a` if `mask` is all ones, `b` if it is zero.

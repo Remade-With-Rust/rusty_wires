@@ -182,12 +182,14 @@ pub fn read_get(text: &str) -> Result<Shown, String> {
     let mut s = Shown::default();
     let mut errno = None;
     for line in text.lines().take_while(|l| !l.is_empty()) {
-        let (key, value) = line.split_once('=').ok_or_else(|| format!("not a key and a value: {line:?}"))?;
+        let (key, value) = line.split_once('=').ok_or("a line is not a name, = and a value")?;
         // the value may be a key: it is not repeated
         let bad = || format!("a bad {key}");
-        let int = || value.parse::<u64>().map_err(|_| bad());
+        fn int<T: std::str::FromStr>(value: &str, bad: impl Fn() -> String) -> Result<T, String> {
+            value.parse().map_err(|_| bad())
+        }
         match (key, s.peers.last_mut()) {
-            ("errno", _) => errno = Some(value.to_owned()),
+            ("errno", _) => errno = Some(int::<i64>(value, bad)?),
             ("public_key", _) => s.peers.push(PeerStatus {
                 key: PublicKey(from_hex(value).map_err(|_| bad())?),
                 preshared_key: [0; 32],
@@ -200,26 +202,26 @@ pub fn read_get(text: &str) -> Result<Shown, String> {
                 post_quantum: false,
             }),
             ("private_key", None) => s.private_key = Some(SecretKey::from_bytes(from_hex(value).map_err(|_| bad())?)),
-            ("listen_port", None) => s.listen_port = int()? as u16,
-            ("fwmark", None) => s.fwmark = int()? as u32,
+            ("listen_port", None) => s.listen_port = int(value, bad)?,
+            ("fwmark", None) => s.fwmark = int(value, bad)?,
             ("preshared_key", Some(p)) => p.preshared_key = from_hex(value).map_err(|_| bad())?,
             ("endpoint", Some(p)) => p.endpoint = Some(value.parse().map_err(|_| bad())?),
             ("post_quantum", Some(p)) => p.post_quantum = value == "true",
-            ("last_handshake_time_sec", Some(p)) => p.last_handshake = Some(Duration::from_secs(int()?)).filter(|d| !d.is_zero()),
+            ("last_handshake_time_sec", Some(p)) => p.last_handshake = Some(Duration::from_secs(int(value, bad)?)).filter(|d| !d.is_zero()),
             ("last_handshake_time_nsec", Some(p)) => {
-                let nanos = int()?;
-                p.last_handshake = p.last_handshake.map(|d| d + Duration::from_nanos(nanos));
+                let nanos = Duration::from_nanos(int(value, bad)?);
+                p.last_handshake = p.last_handshake.map(|d| d.saturating_add(nanos));
             }
-            ("tx_bytes", Some(p)) => p.sent = int()?,
-            ("rx_bytes", Some(p)) => p.received = int()?,
-            ("persistent_keepalive_interval", Some(p)) => p.persistent_keepalive = int()? as u16,
+            ("tx_bytes", Some(p)) => p.sent = int(value, bad)?,
+            ("rx_bytes", Some(p)) => p.received = int(value, bad)?,
+            ("persistent_keepalive_interval", Some(p)) => p.persistent_keepalive = int(value, bad)?,
             ("allowed_ip", Some(p)) => p.allowed_ips.push(value.parse().map_err(|_| bad())?),
             // a newer implementation may show more
             _ => {}
         }
     }
-    match errno.as_deref() {
-        Some("0") => Ok(s),
+    match errno {
+        Some(0) => Ok(s),
         Some(e) => Err(format!("refused: errno {e}")),
         None => Err("the answer was cut short".into()),
     }
@@ -344,6 +346,22 @@ remove=true
         assert_eq!(write_get(&read_get(&text).unwrap()), text);
         assert!(read_get("errno=-22\n\n").unwrap_err().contains("-22"));
         assert!(read_get("listen_port=1\n").is_err(), "cut short");
+    }
+
+    /// Whatever listens on the control socket may answer anything.
+    #[test]
+    fn an_absurd_answer_is_no_panic_and_no_guess() {
+        let peer = format!("public_key={}\n", to_hex(&[1; 32]));
+        let most = u64::MAX;
+        let s = read_get(&format!("{peer}last_handshake_time_sec={most}\nlast_handshake_time_nsec={most}\nerrno=0\n\n")).unwrap();
+        assert_eq!(s.peers[0].last_handshake, Some(Duration::MAX));
+        for line in ["listen_port=65537".to_owned(), "fwmark=4294967296".into(), format!("{peer}persistent_keepalive_interval=65561")] {
+            assert!(read_get(&format!("{line}\nerrno=0\n\n")).is_err(), "{line} was cut to fit");
+        }
+        let secret = to_hex(&[0xab; 32]);
+        for text in [format!("private_key {secret}\nerrno=0\n\n"), format!("errno=private_key={secret}\n\n")] {
+            assert!(!read_get(&text).unwrap_err().contains(&secret), "{text}");
+        }
     }
 
     #[test]

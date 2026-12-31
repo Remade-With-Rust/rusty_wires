@@ -42,11 +42,21 @@ pub struct Between<'a> {
 }
 
 /// What both sides end with.
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Key {
     secret: [u8; 32],
     name: u32,
 }
+
+impl PartialEq for Key {
+    /// In time that does not depend on where they differ.
+    fn eq(&self, other: &Self) -> bool {
+        let differ = self.secret.iter().zip(&other.secret).fold(self.name ^ other.name, |d, (a, b)| d | u32::from(a ^ b));
+        core::hint::black_box(differ) == 0
+    }
+}
+
+impl Eq for Key {}
 
 impl Key {
     /// A name for it that gives nothing away, 24 bits and never zero: for two sides to see whether they

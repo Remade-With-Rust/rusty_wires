@@ -111,6 +111,9 @@ pub struct File {
     pub peers: Vec<PeerSection>,
 }
 
+/// No name in a file is longer. A key in base64 is.
+const LONGEST_NAME: usize = 24;
+
 /// How one name of a section was taken.
 enum Taken {
     Yes,
@@ -148,7 +151,7 @@ impl File {
                         drafts.push(PeerDraft { line, ..Default::default() });
                         "[Peer]"
                     }
-                    _ => return Err(wrong(format!("there is no section {text}"))),
+                    _ => return Err(wrong("there is no such section: only [Interface] and [Peer]".into())),
                 });
                 continue;
             }
@@ -156,6 +159,11 @@ impl File {
                 return Err(wrong("this is not a name, = and a value".into()));
             };
             let (key, value) = (key.trim(), value.trim());
+            // `PrivateKey aGk...=`, its own = forgotten: the key's last character looks like it, and what is
+            // before it like a name. Nothing but letters is ever repeated
+            if !key.bytes().all(|b| b.is_ascii_alphabetic()) || key.len() > LONGEST_NAME {
+                return Err(wrong("what is before the = is not a name".into()));
+            }
             let Some(section) = section else {
                 return Err(wrong(format!("{key} comes before any section")));
             };
@@ -355,7 +363,7 @@ PersistentKeepalive = off
             ("[Interface]\nPrivateKey = sEcReT", 2, "PrivateKey does not read"),
             ("ListenPort = 1", 1, "before any section"),
             ("[Interface]\n\nPort = 1", 3, "[Interface] has no Port"),
-            ("[Server]", 1, "[Server]"),
+            ("[Server]", 1, "no such section"),
             ("[Interface]\n[Peer]\nAllowedIPs = 10.0.0.0/8", 2, "no PublicKey"),
             ("[Interface]\nhello", 2, "not a name"),
             ("[Interface]\nMTU = big", 2, "MTU"),
@@ -366,6 +374,14 @@ PersistentKeepalive = off
             let m = File::parse(text).unwrap_err();
             assert!(m.line == line && m.what.contains(what), "{text:?}: {m}");
             assert!(!m.what.contains("sEcReT"));
+        }
+        // a key ends in = itself, so a line that lacks its own still splits in two
+        let secret = key(0xab);
+        for line in [format!("PrivateKey {secret}"), format!("PrivateKey{secret}"), secret.clone(), format!("[{secret}"), format!("PrivateKey: {secret}")] {
+            for before in ["", "[Interface]\n", "[Peer]\n"] {
+                let m = File::parse(&format!("{before}{line}\n")).unwrap_err();
+                assert!(!m.what.contains(&secret[..43]), "{line}: {m}");
+            }
         }
     }
 
